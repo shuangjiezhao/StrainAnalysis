@@ -25,7 +25,7 @@ pip install git+https://github.com/shuangjiezhao/strain-analysis.git
 ## Usage
 ```python
 ### Example
-pythonCopyfrom strain_analysis import StrainAnalysis
+from strain_analysis import StrainAnalysis
 
 ### Initialize strain analysis
 sa = StrainAnalysis()
