@@ -47,6 +47,50 @@ fig, ax = sa.out_plane(color=['blue', 'red'], layer='cof')
 
 The height map shows where each COF atom sits relative to the mean height of the relaxed COF. It is not the distance to the graphene, and not the change in height during relaxation.
 
+## Height maps: up, down and zero
+In every height map the first color means down, the last one up, and the middle color is always zero. By default blue is down, grey is zero and red is up. The scale runs from `-limit` to `limit`.
+
+Without `limit` the scale is fitted to the structure, so the same shade means a different height in another figure. To compare structures, give all of them the same limit. `common_limit` finds one that fits:
+
+```python
+limit = StrainAnalysis.common_limit([sa_1, sa_2])   # one StrainAnalysis object per structure
+sa_1.out_plane(limit=limit)
+sa_2.out_plane(limit=limit)
+```
+
+An arrow at the end of a colorbar means that some values lie beyond the scale. The label says which direction is up. `vmin` and `vmax` still set an uneven scale.
+
+## The COF on top of graphene
+There are three ways to show both layers in one figure. Call `prepare_G` and `prepare_COF` first.
+
+**Compare a quantity in both layers.** `compare_layers` uses one color scale, so the same color means the same value in the graphene and in the COF. The COF has thick bonds with a black border.
+
+```python
+sa.compare_layers('strain', './', values='percent')
+sa.compare_layers('height', './', values='height', limit=0.3)
+```
+
+`values` is `'percent'` or `'angstrom'` (bond length change), `'xx'`, `'yy'` or `'xy'` (strain tensor) or `'height'` (from the mean height of each layer). For the same scale in several figures, use `limit=StrainAnalysis.common_limit([sa_1, sa_2], 'percent')`.
+
+**Show where the COF lies on a graphene map.** `add_COF` draws it in one color with a white border. Black or grey does not clash with the colors of the map.
+
+```python
+fig, ax = sa.out_plane()
+sa.add_COF(fig, ax, 'black', 'cof_on_height', './', show_hydrogens=False)
+```
+
+`linewidth`, `outline` and `atom_size` set the sizes. `linewidth=0.5, outline=0, transparancy=0.7` gives thin lines as in earlier versions.
+
+**Color the COF by element or by its own values.** Use a map in greys below it, so that only one layer is colored:
+
+```python
+fig, ax = sa.out_plane(color=['lightgrey', '0.2'])
+sa.add_COF(fig, ax, 'elements', 'cof_elements', './', show_atoms=True)
+sa.add_COF(fig, ax, ['blue', 'lightgrey', 'red'], 'cof_strain', './', values='percent')
+```
+
+`'elements'` adds a legend, and a dict such as `{'N': 'orange'}` replaces single colors. A list of colors adds a second colorbar below the map.
+
 ## Key Features
 - Atomic layer separation analysis
 - Interlayer distance calculation
