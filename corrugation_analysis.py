@@ -38,6 +38,7 @@ FLAT_SHARE = 0.8      # share of the atoms of a ring that must be at the height 
 RING_ATOMS = 6        # graphene has empty rings, so rings are widened until they hold this many atoms
 LEVEL_SPREAD = 1.0    # Å; atoms at more similar distances from the center cannot show that a bottom is level
 CENTER_SHIFT = 1.5    # Å; how far the fit may move a pore center along x and y
+POOR_FIT = 0.9        # R²; below it the fit does not describe the sheet, and a warning is given
 
 
 @dataclass
@@ -276,7 +277,8 @@ class CorrugationAnalyzer:
         """Find each pore of the cell once: a list of dicts, the pore with the most atoms first.
 
         A pore is a connected group of atoms in the outer 30 % of the height range. Groups are
-        followed across the cell boundary, so it does not matter where the cell is cut.
+        followed across the cell boundary, so it does not matter where the cell is cut. A pore
+        less than 70 % as deep as the deepest one is therefore not found.
         """
         if np.ptp(heights) < FLAT_SHEET:
             return []
@@ -449,6 +451,12 @@ class CorrugationAnalyzer:
         centers = np.array([pore['center'] for pore in pores]).reshape(-1, 2)
         surface, parameters, r2, centers = self.fit_surface(sheet, points, heights, centers,
                                                             self._spacing(sheet, centers).min(initial=np.inf))
+        if len(centers) and self.analysis_config.surface_fit_type == 'truncated_cone' and r2 < POOR_FIT:
+            warnings.warn(f'the fitted surface describes the heights poorly (R² = {r2:.2f}), so the depth and shape of the '
+                          'pores from the fit are not reliable. This happens if the sheet has bumps other than the pores, '
+                          'pores of different shape (set symmetric_pores=False), or pores less than '
+                          f'{100 * (1 - PORE_FRACTION):.0f} % as deep as the deepest one, which are not found',
+                          stacklevel=2)
         result = {'positions': layer.positions, 'heights': heights, 'cof_side': side, 'sheet': sheet,
                   'n_atoms': len(layer), 'height_range': np.ptp(heights), 'roughness': heights.std(),
                   'pore_centers': centers, 'pore_spacing': self._spacing(sheet, centers)}
