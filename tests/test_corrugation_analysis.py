@@ -83,7 +83,8 @@ def test_all_pores_of_a_rectangular_cell_are_found():
 def test_pores_of_different_size():
     stack, _ = sandwich([((0.1, 0.2), cone(1.2, 6, 2)), ((0.6, 0.7), cone(0.9, 3, 2))], (14, 8), square=True)
     analyzer = CorrugationAnalyzer()
-    assert analyzer.analyze(stack)['r2_surface'] < 0.9
+    with pytest.warns(UserWarning, match='symmetric_pores=False'):
+        assert analyzer.analyze(stack)['r2_surface'] < 0.9
     analyzer.configure_analysis(symmetric_pores=False)
     result = analyzer.analyze(stack)
     assert result['r2_surface'] > 0.999
@@ -307,3 +308,19 @@ def test_settings_of_the_earlier_scripts(folder, tmp_path):
 def test_unknown_setting_gives_a_warning():
     with pytest.warns(UserWarning, match='plot3d_zlim'):
         CorrugationAnalyzer().configure_plots(plot3d_zlim=(-2, 1))
+
+
+def test_a_missed_shallow_pore_gives_a_warning():
+    """A pore less than 70 % as deep as the deepest is not found, and the fit must not pass as good."""
+    pores = [((0.25, 0.25), cone(1.6, 3, 1.5)), ((0.75, 0.75), cone(1.0, 3, 1.5))]
+    stack, _ = sandwich(pores, size=(14, 14))
+    with pytest.warns(UserWarning, match='describes the heights poorly'):
+        result = CorrugationAnalyzer().analyze(stack)
+    assert len(result['pore_centers']) == 1
+    assert result['r2_surface'] < 0.9
+
+
+def test_a_good_fit_gives_no_warning(recwarn):
+    stack, _ = sandwich([((0.5, 0.5), cone(1.3, 6, 2.5))], noise=0.01)
+    CorrugationAnalyzer().analyze(stack)
+    assert not [warning for warning in recwarn if 'poorly' in str(warning.message)]
