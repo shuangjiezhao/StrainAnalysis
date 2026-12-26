@@ -33,7 +33,7 @@ RANGES = ('#1b2f7d','#2370cd','#35b4e8','0.8','#f2a600','#e8590c','#8f0f24')
 #colors and ranges of the published figures (Small 2026, e73525, Figure 4)
 PAPER_GRADIENT = ('red','cyan','blue')
 DISTANCE_COLORS = ('#2166ac','#d1e5f0','orange','#d6604d','#b2182b')
-DISTANCE_RANGES = (3,3.5,4,6,6.5,7)
+DISTANCE_RANGES = (3,3.48,4,6,6.52,7)
 
 class StrainAnalysis:
     def __init__(self):
@@ -132,43 +132,88 @@ class StrainAnalysis:
         coor_2 = [i[2] for i in layer2.get_positions()]
         interlayer_d = abs(np.mean(coor_1)-np.mean(coor_2))
         return interlayer_d
-    def interlayer_distance(self,other,layer='graphene'):
-        """Vertical distance in Å from each atom of a prepared layer to the sheet other.
+    @staticmethod
+    def _repeated(other,flat,margin=5):
+        """Positions of the layer other, repeated until it reaches margin Å beyond the points flat."""
+        points = other.get_positions()
+        if not other.get_pbc()[:2].all():
+            return points
+        cell = np.array(other.get_cell())[:2]
+        to_cells = np.linalg.inv(cell[:,:2])
+        margin = margin*np.linalg.norm(to_cells,axis=0)
+        low = np.floor((flat@to_cells).min(axis=0)-(points[:,:2]@to_cells).max(axis=0)-margin).astype(int)
+        high = np.ceil((flat@to_cells).max(axis=0)-(points[:,:2]@to_cells).min(axis=0)+margin).astype(int)
+        shifts = np.stack(np.meshgrid(*(np.arange(l,h+1) for l,h in zip(low,high))),axis=-1).reshape(-1,2)
+        return (points[None]+(shifts@cell)[:,None]).reshape(-1,3)
+
+    def interlayer_distance(self,other,layer='graphene',method='sheet'):
+        """Distance in Å between a prepared layer and the layer other, for each atom of the flake.
 
         other is the second layer of the same optimized structure, from
         layer_sep, for example the other graphene of a graphene/COF/graphene
-        stack. Its height is interpolated between its atoms at the x and y of
-        each atom of the flake. Atoms with nothing opposite, such as graphene
-        below the pores of a COF, get nan. If other is not periodic, this also
-        holds for atoms beyond its edge.
+        stack.
+
+        method='sheet' (default) gives the vertical distance to the other layer
+        itself, interpolated between its atoms at the x and y of the atom. On a
+        slope the shortest distance is a little smaller. Atoms with nothing
+        opposite, such as graphene below the pores of a COF, get nan. If other is
+        not periodic, this also holds for atoms beyond its edge.
+
+        method='midplane' is the definition used in the published figures: twice
+        the height of the atom above or below the plane halfway between the mean
+        heights of the two layers. It gives the same result where the two layers
+        are mirror images of each other. Elsewhere it is off by
+        abs(z_top + z_bottom - 2 * midplane), for example if one layer bends more
+        than the other or if the whole stack is tilted.
+        """
+        if method not in ('midplane','sheet'):
+            raise ValueError(f"method must be 'sheet' or 'midplane', got {method!r}")
+        data = self._layer(layer)
+        flat = np.column_stack([data('str_opt_x'),data('str_opt_y')])
+        z = np.array(data('str_opt_z'))
+        points = self._repeated(other,flat)
+
+        distance = np.full(len(flat),np.nan)
+        if len(points) >= 3:
+            mesh = Delaunay(points[:,:2])
+            found = mesh.find_simplex(flat)
+            corners = points[mesh.simplices[found]]
+            #a ring of the sheet has short triangles, a pore has long ones
+            longest = np.linalg.norm(corners[:,:,:2]-np.roll(corners[:,:,:2],1,axis=1),axis=2).max(axis=1)
+            covered = (found >= 0) & (longest < 3.5)
+            first = np.einsum('nij,nj->ni',mesh.transform[found,:2],flat-mesh.transform[found,2])
+            weights = np.column_stack([first,1-first.sum(axis=1)])
+            height = (weights*corners[:,:,2]).sum(axis=1)
+            distance[covered] = np.abs(height-z)[covered]
+        if method == 'sheet':
+            return distance
+
+        if np.isnan(distance).mean() > 0.2:
+            raise ValueError('the other layer has pores or does not cover the flake, so there is no midplane '
+                             "between two full sheets. Use method='sheet' for the distance to such a layer.")
+        midplane = (z.mean()+other.get_positions()[:,2].mean())/2
+        return 2*np.abs(z-midplane)
+
+    def sliding(self,other,layer='graphene',cutoff=0.71):
+        """In-plane distance in Å from each atom of a prepared layer to the closest atom of other.
+
+        It shows how far two graphene sheets have moved sideways from perfect
+        stacking. Heights are ignored and periodic images are included. Atoms
+        without a partner within cutoff get nan, such as every second atom in
+        AB stacking. cutoff is half a bond length by default. If the sheets have
+        moved further, the closest atom is another one than before, so larger
+        movements cannot be measured in this way.
         """
         data = self._layer(layer)
         flat = np.column_stack([data('str_opt_x'),data('str_opt_y')])
-        points = other.get_positions()
-        if other.get_pbc()[:2].all():
-            #repeat the sheet until it reaches beyond the flake on every side
-            cell = np.array(other.get_cell())[:2]
-            to_cells = np.linalg.inv(cell[:,:2])
-            margin = 5*np.linalg.norm(to_cells,axis=0)
-            low = np.floor((flat@to_cells).min(axis=0)-(points[:,:2]@to_cells).max(axis=0)-margin).astype(int)
-            high = np.ceil((flat@to_cells).max(axis=0)-(points[:,:2]@to_cells).min(axis=0)+margin).astype(int)
-            shifts = np.stack(np.meshgrid(*(np.arange(l,h+1) for l,h in zip(low,high))),axis=-1).reshape(-1,2)
-            points = (points[None]+(shifts@cell)[:,None]).reshape(-1,3)
+        distance = cKDTree(self._repeated(other,flat)[:,:2]).query(flat)[0]
+        return np.where(distance <= cutoff,distance,np.nan)
 
-        distance = np.full(len(flat),np.nan)
-        if len(points) < 3:
-            return distance
-        mesh = Delaunay(points[:,:2])
-        found = mesh.find_simplex(flat)
-        corners = points[mesh.simplices[found]]
-        #a ring of the sheet has short triangles, a pore has long ones
-        longest = np.linalg.norm(corners[:,:,:2]-np.roll(corners[:,:,:2],1,axis=1),axis=2).max(axis=1)
-        covered = (found >= 0) & (longest < 3.5)
-        first = np.einsum('nij,nj->ni',mesh.transform[found,:2],flat-mesh.transform[found,2])
-        weights = np.column_stack([first,1-first.sum(axis=1)])
-        height = (weights*corners[:,:,2]).sum(axis=1)
-        distance[covered] = np.abs(height-np.array(data('str_opt_z')))[covered]
-        return distance
+    @staticmethod
+    def lattice_change(original,optimized):
+        """Change of the in-plane cell, as {'a': ..., 'b': ..., 'gamma': ...} in percent of original."""
+        before,after = (structure.cell.cellpar()[[0,1,5]] for structure in (original,optimized))
+        return dict(zip(('a','b','gamma'),((after-before)/before*100).tolist()))
 
     def d_vacuum(self,layer):
         """Mean height of the layer above z = 0, negative for a layer below it."""
@@ -657,31 +702,87 @@ class StrainAnalysis:
         return LinearSegmentedColormap.from_list('rgba', list(RANGES if color is None else color), N=257)(0.5 + step / (2 * max(below, above, 1)))
 
     @staticmethod
-    def _color_scale(values, color, mode, ranges, limit, vmin=None, vmax=None):
+    def _color_list(color):
+        """Colors as a list, also for the name of a matplotlib colormap such as 'RdBu_r'."""
+        if isinstance(color, str):
+            return list(plt.get_cmap(color)(np.linspace(0, 1, 257)))
+        return list(color)
+
+    @staticmethod
+    def _boundaries(ranges):
+        """Boundaries of the ranges as an array, checked."""
+        bounds = np.array(ranges, dtype=float)
+        if bounds.ndim != 1 or len(bounds) < 2 or not np.isfinite(bounds).all() or np.any(np.diff(bounds) <= 0):
+            raise ValueError(f'ranges must be a number, or a list of boundaries from low to high, got {ranges!r}')
+        return bounds
+
+    @staticmethod
+    def _color_scale(values, color, mode, ranges, limit, vmin=None, vmax=None, weights=None, gradient_range=None):
         """Colors of a map: (cmap, norm, options of its colorbar).
 
-        mode is 'gradient' or 'ranges'; None means 'ranges' if ranges is given.
-        A gradient runs from vmin to vmax, or from -limit to limit without them.
+        mode is 'gradient' or 'ranges'; None means 'ranges' if ranges is given
+        without weights. A gradient runs from vmin to vmax, or from -limit to
+        limit without them.
+
+        Two options stretch a gradient. gradient_range=(low, high) changes the
+        color only between low and high. ranges with weights gives each range
+        its share of the gradient, by default the same share.
         """
         if mode is None:
-            mode = 'gradient' if ranges is None else 'ranges'
+            mode = 'gradient' if ranges is None or weights is not None else 'ranges'
         if mode not in ('gradient', 'ranges'):
             raise ValueError(f"mode must be 'gradient' or 'ranges', got {mode!r}")
         if limit is not None and not (np.isfinite(limit) and limit > 0):
             raise ValueError(f'limit must be a positive number, got {limit!r}')
         if limit is not None and (vmin is not None or vmax is not None):
             raise ValueError('give either limit or vmin and vmax, not both')
+        if limit is not None and np.ndim(ranges) > 0:
+            raise ValueError('limit has no effect when ranges lists the boundaries; leave one of them out')
+        if color is not None:
+            color = StrainAnalysis._color_list(color)
+        boundary_ticks = ticker.FuncFormatter(lambda value, _: f'{value:.4g}'.replace('-', '\u2212'))
 
         if mode == 'gradient':
+            color = list(DIVERGING) if color is None else color
+            if gradient_range is not None and (ranges is not None or weights is not None):
+                raise ValueError('give either gradient_range or ranges with weights, not both')
+            if weights is not None and ranges is None:
+                raise ValueError('weights needs ranges, the boundaries between which each weight holds')
+            colorbar = {}
+            #values and the position of their color in the gradient, from 0 to 1
+            stretch = None
             if ranges is not None:
-                raise ValueError("ranges needs mode='ranges'")
-            if vmin is None and vmax is None:
+                if np.ndim(ranges) == 0:
+                    raise ValueError("a gradient needs the boundaries as a list in ranges, not their number")
+                if vmin is not None or vmax is not None:
+                    raise ValueError('ranges already sets both ends of the scale; leave out vmin and vmax')
+                bounds = StrainAnalysis._boundaries(ranges)
+                weights = np.ones(len(bounds) - 1) if weights is None else np.array(weights, dtype=float)
+                if weights.shape != (len(bounds) - 1,) or not np.all(weights > 0) or not np.isfinite(weights).all():
+                    raise ValueError(f'weights must be {len(bounds) - 1} positive numbers, one for each range')
+                vmin, vmax = bounds[0], bounds[-1]
+                stretch = bounds, np.concatenate([[0], np.cumsum(weights) / weights.sum()])
+                colorbar = {'ticks': bounds, 'format': boundary_ticks}
+            elif vmin is None and vmax is None:
                 limit = StrainAnalysis._largest(values) if limit is None else limit
                 vmin, vmax = -limit, limit
-            cmap = LinearSegmentedColormap.from_list('rgba', list(DIVERGING if color is None else color), N=256)
+            if gradient_range is not None:
+                low, high = StrainAnalysis._boundaries(gradient_range)[[0, -1]]
+                if len(gradient_range) != 2:
+                    raise ValueError(f'gradient_range must be (low, high), got {gradient_range!r}')
+                vmin, vmax = min(vmin, low), max(vmax, high)
+                stretch = [vmin, low, high, vmax], [0, 0, 1, 1]
+            if stretch is None:
+                cmap = LinearSegmentedColormap.from_list('rgba', color, N=256)
+            else:
+                steps = 1024
+                middles = vmin + (np.arange(steps) + 0.5) / steps * (vmax - vmin)
+                gradient = LinearSegmentedColormap.from_list('rgba', color, N=steps)
+                cmap = ListedColormap(gradient(np.interp(middles, *stretch)))
             norm = Normalize(vmin=vmin, vmax=vmax)
-            colorbar = {}
         else:
+            if weights is not None or gradient_range is not None:
+                raise ValueError("weights and gradient_range belong to mode='gradient'")
             if vmin is not None or vmax is not None:
                 raise ValueError("vmin and vmax belong to mode='gradient'; set the boundaries with ranges instead")
             if ranges is None:
@@ -691,18 +792,13 @@ class StrainAnalysis:
                     raise ValueError(f'the number of ranges must be a whole number of at least 2, got {ranges!r}')
                 bounds = StrainAnalysis._round_ranges(int(ranges), StrainAnalysis._largest(values) if limit is None else limit)
             else:
-                if limit is not None:
-                    raise ValueError('limit has no effect when ranges lists the boundaries; leave one of them out')
-                bounds = np.array(ranges, dtype=float)
-                if bounds.ndim != 1 or len(bounds) < 2 or not np.isfinite(bounds).all() or np.any(np.diff(bounds) <= 0):
-                    raise ValueError(f'ranges must be a number, or a list of boundaries from low to high, got {ranges!r}')
+                bounds = StrainAnalysis._boundaries(ranges)
             colors = StrainAnalysis._range_colors(bounds, color)
             cmap = ListedColormap(colors)
             norm = BoundaryNorm(bounds, len(colors))
             vmin, vmax = bounds[0], bounds[-1]
             #blocks of equal height, so that narrow ranges can be read as well
-            colorbar = {'spacing': 'uniform', 'drawedges': True, 'ticks': bounds,
-                        'format': ticker.FuncFormatter(lambda value, _: f'{value:.4g}'.replace('-', '\u2212'))}
+            colorbar = {'spacing': 'uniform', 'drawedges': True, 'ticks': bounds, 'format': boundary_ticks}
         colorbar['extend'] = StrainAnalysis._extend(values, vmin, vmax)
         #values that are missing are grey
         return cmap.with_extremes(bad='0.6'), norm, colorbar
@@ -748,6 +844,34 @@ class StrainAnalysis:
         return float(np.nanmin(np.concatenate(found))), float(np.nanmax(np.concatenate(found)))
 
     @staticmethod
+    def percentile_ranges(analyses, percentiles=(10, 90), values='height', layer='graphene'):
+        """Boundaries for ranges, taken from the percentiles of the values.
+
+        (10, 90) gives [smallest value, 10th percentile, 90th percentile,
+        largest value]. All structures in analyses are pooled into one list of
+        boundaries, so that a color means the same in all their maps. Boundaries
+        from a single structure only fit that structure.
+
+        values is the quantity, as in compare_layers. Heights and strain tensors
+        are counted per atom, bond length changes per bond. analyses can also
+        hold arrays of numbers, such as from interlayer_distance.
+        """
+        found = []
+        for analysis in analyses:
+            if isinstance(analysis, StrainAnalysis):
+                atom_values, bond_values, _ = analysis._layer_values(layer, values)
+                analysis = bond_values if values in ('angstrom', 'percent') else atom_values
+            found.append(np.asarray(analysis, dtype=float))
+        if not found:
+            raise ValueError('analyses must contain at least one structure')
+        found = np.concatenate(found)
+        found = found[~np.isnan(found)]
+        bounds = [found.min(), *np.percentile(found, percentiles), found.max()]
+        if np.any(np.diff(bounds) <= 0):
+            raise ValueError(f'these percentiles give no separate ranges: {[round(float(b), 4) for b in bounds]}')
+        return [float(b) for b in bounds]
+
+    @staticmethod
     def _show_axes(ax, show_axes, labelsize, fontsize):
         """Label x and y in Å, or remove their ticks."""
         if show_axes:
@@ -758,59 +882,81 @@ class StrainAnalysis:
             ax.set_xticks([])
             ax.set_yticks([])
 
-    def distance_map(self, other, color=None, layer='graphene', linewidth=1, size=5, vmin=None, vmax=None, labelsize=12, fontsize=13, mode=None, ranges=None, show_axes=False):
-        """Map the distance of each atom to another layer, in Å.
-
-        other is that layer in the optimized structure, see interlayer_distance.
-        Bonds show the mean of their two atoms. Atoms and bonds without a
-        value are grey.
-
-        By default each range between 3, 3.5, 4, 6, 6.5 and 7 Å has its own
-        color, from blue (close) to red (far), so that a color means the same
-        distance for every structure. ranges lists other boundaries, with one
-        color each in color, or any other number of colors to spread over them.
-        mode='gradient' changes the color smoothly from vmin to vmax, by default
-        the smallest and largest distance.
-        """
+    def _atom_map(self, layer, atom_values, scale, label, linewidth, size, labelsize, fontsize, show_axes):
+        """Draw one value per atom. Bonds show the mean of their two atoms."""
         data = self._layer(layer)
-        distance = self.interlayer_distance(other, layer)
-        if np.isnan(distance).all():
-            raise ValueError(f'no atom of the {layer} flake has an atom of the other layer above or below it')
-        color = list(DISTANCE_COLORS if color is None else color)
-        if mode == 'gradient':
-            vmin = np.nanmin(distance) if vmin is None else vmin
-            vmax = np.nanmax(distance) if vmax is None else vmax
-        else:
-            ranges = DISTANCE_RANGES if ranges is None else ranges
-            if np.ndim(ranges) != 1:
-                raise ValueError(f'ranges must be a list of boundaries from low to high, got {ranges!r}')
-            count = len(ranges)-1
-            if len(color) != count:
-                color = list(LinearSegmentedColormap.from_list('rgba', color)(np.linspace(0, 1, max(count, 1))))
-        cmap, norm, colorbar = self._color_scale(distance, color, mode, ranges, None, vmin, vmax)
-        if 'spacing' in colorbar:
-            colorbar['spacing'] = 'proportional'
-
+        cmap, norm, colorbar = scale
         fig, ax = plt.subplots()
         ax.set_aspect('equal', adjustable='box')
         x, y = np.array(data('str_opt_x')), np.array(data('str_opt_y'))
         segments = np.stack([np.column_stack([data(f'bondlist_{end}_coor_x'), data(f'bondlist_{end}_coor_y')])
                              for end in ('left', 'right')], axis=1)
         lc = LineCollection(segments, linewidths=linewidth, cmap=cmap, norm=norm)
-        lc.set_array(np.ma.masked_invalid(distance[np.array(data('bond_atoms'), dtype=int).reshape(-1, 2)].mean(axis=1)))
+        lc.set_array(np.ma.masked_invalid(atom_values[np.array(data('bond_atoms'), dtype=int).reshape(-1, 2)].mean(axis=1)))
         ax.add_collection(lc)
-        scatter = ax.scatter(x, y, s=size, c=distance, cmap=cmap, norm=norm, linewidths=0, plotnonfinite=True, zorder=5)
+        scatter = ax.scatter(x, y, s=size, c=atom_values, cmap=cmap, norm=norm, linewidths=0, plotnonfinite=True, zorder=5)
         ax.set_xlim(x.min() - 1, x.max() + 1)
         ax.set_ylim(y.min() - 1, y.max() + 1)
 
         cax = make_axes_locatable(ax).append_axes("right", size="5%", pad="3%")
         cb = fig.colorbar(scatter, cax=cax, **colorbar)
         cb.ax.tick_params(labelsize=labelsize)
-        cb.set_label('$d$ / $\\AA$', fontsize=fontsize)
+        cb.set_label(label, fontsize=fontsize)
         self._show_axes(ax, show_axes, labelsize, fontsize)
         return fig, ax
 
-    def out_plane(self, color=None, transparency=0.7, linewidth=0.5, vmin=None, vmax=None, labelsize=14, fontsize=16, colorbar_tick_locator=0.1, layer='graphene', limit=None, mode=None, ranges=None, show_axes=False):
+    def distance_map(self, other, color=None, layer='graphene', linewidth=1, size=5, vmin=None, vmax=None, labelsize=12, fontsize=13, mode=None, ranges=None, show_axes=False, method='sheet', weights=None, gradient_range=None):
+        """Map the distance of each atom to another layer, in Å.
+
+        other is that layer in the optimized structure. method is 'sheet' or
+        'midplane', see interlayer_distance; 'midplane' is the definition of the
+        published figures and needs two full sheets. Bonds show the mean of their
+        two atoms. Atoms and bonds without a value are grey.
+
+        By default each range between 3, 3.48, 4, 6, 6.52 and 7 Å has its own
+        color, from blue (close) to red (far), so that a color means the same
+        distance for every structure. ranges lists other boundaries, with one
+        color each in color, or any other number of colors to spread over them.
+        mode='gradient' changes the color smoothly from vmin to vmax, by default
+        the smallest and largest distance. gradient_range and weights stretch
+        the gradient, see out_plane.
+        """
+        distance = self.interlayer_distance(other, layer, method)
+        if np.isnan(distance).all():
+            raise ValueError(f'no atom of the {layer} flake has an atom of the other layer above or below it')
+        color = self._color_list(DISTANCE_COLORS if color is None else color)
+        if mode is None:
+            mode = 'ranges' if weights is None and gradient_range is None else 'gradient'
+        if mode == 'gradient' and ranges is None:
+            vmin = np.nanmin(distance) if vmin is None else vmin
+            vmax = np.nanmax(distance) if vmax is None else vmax
+        elif mode == 'ranges':
+            ranges = DISTANCE_RANGES if ranges is None else ranges
+            if np.ndim(ranges) != 1:
+                raise ValueError(f'ranges must be a list of boundaries from low to high, got {ranges!r}')
+            count = len(ranges)-1
+            if len(color) != count:
+                color = list(LinearSegmentedColormap.from_list('rgba', color)(np.linspace(0, 1, max(count, 1))))
+        cmap, norm, colorbar = self._color_scale(distance, color, mode, ranges, None, vmin, vmax, weights, gradient_range)
+        if 'spacing' in colorbar:
+            colorbar['spacing'] = 'proportional'
+        return self._atom_map(layer, distance, (cmap, norm, colorbar), '$d$ / $\\AA$', linewidth, size, labelsize, fontsize, show_axes)
+
+    def sliding_map(self, other, color='viridis', layer='graphene', linewidth=1, size=8, vmin=0, vmax=None, labelsize=12, fontsize=13, cutoff=0.71, show_axes=False):
+        """Map how far each atom has moved sideways from the closest atom of another layer, in Å.
+
+        See sliding. Atoms without a partner within cutoff are grey. The scale
+        runs from vmin to vmax, by default from zero to the largest value. Give
+        the same vmax to the maps of different structures to compare them.
+        """
+        distance = self.sliding(other, layer, cutoff)
+        if np.isnan(distance).all():
+            raise ValueError(f'no atom of the {layer} flake has an atom of the other layer within {cutoff} Å in the plane')
+        vmax = max(np.nanmax(distance), vmin + 1e-6) if vmax is None else vmax
+        scale = self._color_scale(distance, color, 'gradient', None, None, vmin, vmax)
+        return self._atom_map(layer, distance, scale, 'Sliding / $\\AA$', linewidth, size, labelsize, fontsize, show_axes)
+
+    def out_plane(self, color=None, transparency=0.7, linewidth=0.5, vmin=None, vmax=None, labelsize=14, fontsize=16, colorbar_tick_locator=0.1, layer='graphene', limit=None, mode=None, ranges=None, show_axes=False, weights=None, gradient_range=None):
         """Map the height of the atoms and bonds in Å.
 
         layer='graphene' (default) measures heights from the reference given to
@@ -827,6 +973,13 @@ class StrainAnalysis:
         of boundaries in Å, or the number of equal ranges up to limit (7 by
         default). color is then one color per range, or any other number of
         colors to spread over the ranges.
+
+        gradient_range=(low, high) keeps the gradient between low and high, with
+        one solid color below and one above. weights, together with ranges,
+        gives each range its share of a smooth gradient: a larger weight shows
+        more detail in that range. mode='gradient' with ranges alone gives every
+        range the same share. color can also be the name of a matplotlib
+        colormap, such as 'RdBu_r'.
 
         show_axes=True labels x and y in Å.
         """
@@ -851,7 +1004,7 @@ class StrainAnalysis:
         elif limit is None and mode != 'ranges' and ranges is None:
             vmin = min(data('bond_z_change')) if vmin is None else vmin
             vmax = max(data('bond_z_change')) if vmax is None else vmax
-        cmap, norm, colorbar = self._color_scale(heights, color, mode, ranges, limit, vmin, vmax)
+        cmap, norm, colorbar = self._color_scale(heights, color, mode, ranges, limit, vmin, vmax, weights, gradient_range)
         
         # Create figure and axis
         fig, ax = plt.subplots()
@@ -889,7 +1042,7 @@ class StrainAnalysis:
         
         return fig, ax
     
-    def in_plane(self, color=None, linewidth=1.5, vmin=None, vmax=None, unit='angstrom', layer='graphene', limit=None, mode=None, ranges=None, show_axes=False):
+    def in_plane(self, color=None, linewidth=1.5, vmin=None, vmax=None, unit='angstrom', layer='graphene', limit=None, mode=None, ranges=None, show_axes=False, weights=None, gradient_range=None):
         """Map the bond length change onto the bonds.
 
         unit='angstrom' (default) colors bonds by the change in length in Å.
@@ -936,7 +1089,7 @@ class StrainAnalysis:
             vmin = np.nanmin(bond_values) if vmin is None else vmin
             vmax = np.nanmax(bond_values) if vmax is None else vmax
         # bonds without an original length are grey
-        cmap_bond, norm, colorbar = self._color_scale(bond_values, color, mode, ranges, limit, vmin, vmax)
+        cmap_bond, norm, colorbar = self._color_scale(bond_values, color, mode, ranges, limit, vmin, vmax, weights, gradient_range)
         
         # Create figure and axis
         fig, ax = plt.subplots()
@@ -962,7 +1115,7 @@ class StrainAnalysis:
         
         return fig, ax
 
-    def strain_map(self, color=None, component='xx', layer='graphene', linewidth=1.5, size=8, vmin=None, vmax=None, labelsize=12, fontsize=13, limit=None, mode=None, ranges=None, show_axes=False):
+    def strain_map(self, color=None, component='xx', layer='graphene', linewidth=1.5, size=8, vmin=None, vmax=None, labelsize=12, fontsize=13, limit=None, mode=None, ranges=None, show_axes=False, weights=None, gradient_range=None):
         """Map one component of the strain tensor, in percent, onto the atoms.
 
         component is 'xx' (stretch along x), 'yy' (stretch along y) or 'xy'
@@ -984,7 +1137,7 @@ class StrainAnalysis:
         if (vmin is None) != (vmax is None) and mode != 'ranges' and ranges is None:
             vmin = -self._largest(strain) if vmin is None else vmin
             vmax = self._largest(strain) if vmax is None else vmax
-        cmap, norm, colorbar = self._color_scale(strain, color, mode, ranges, limit, vmin, vmax)
+        cmap, norm, colorbar = self._color_scale(strain, color, mode, ranges, limit, vmin, vmax, weights, gradient_range)
 
         fig, ax = plt.subplots()
         ax.set_aspect('equal', adjustable='box')
@@ -1020,7 +1173,7 @@ class StrainAnalysis:
 #plot COF frame on top of graphene
     def add_COF(self,fig,ax,color,name,path,show_atoms = 'False',clear_after = 'True',transparancy = 1,zorder = 10,linewidth = 1.5,
                 outline = 1,outline_color = None,atom_size = None,show_hydrogens = 'True',values = 'height',limit = None,
-                labelsize = 12,fontsize = 13,mode = None,ranges = None):
+                labelsize = 12,fontsize = 13,mode = None,ranges = None,weights = None,gradient_range = None):
         """Draw the COF on top of a graphene map and save the figure as path + name + '.png'.
 
         color sets how the COF is drawn:
@@ -1047,8 +1200,8 @@ class StrainAnalysis:
         show_atoms,clear_after,show_hydrogens = (str(flag) == 'True' for flag in (show_atoms,clear_after,show_hydrogens))
         by_element = isinstance(color,dict) or (isinstance(color,str) and color == 'elements')
         by_value = not by_element and not is_color_like(color)
-        if not by_value and (mode is not None or ranges is not None):
-            raise ValueError('mode and ranges color the COF by its values; pass a list of colors, or None for the default ones')
+        if not by_value and any(option is not None for option in (mode,ranges,weights,gradient_range)):
+            raise ValueError('mode, ranges, weights and gradient_range color the COF by its values; pass a list of colors, or None for the default ones')
         if outline_color is None:
             outline_color = 'black' if by_value else 'white'
         if atom_size is None:
@@ -1104,7 +1257,7 @@ class StrainAnalysis:
             atom_values,bond_values,label = self._layer_values('cof',values)
             label = 'COF '+label+('\n'+self._up() if values == 'height' else '')
             shown = np.concatenate([atom_values[atoms],bond_values[bonds]])
-            cmap,norm,colorbar = self._color_scale(shown,color,mode,ranges,limit)
+            cmap,norm,colorbar = self._color_scale(shown,color,mode,ranges,limit,None,None,weights,gradient_range)
             added.append(half_bonds(cmap=cmap,norm=norm,array=np.ma.masked_invalid(bond_values[bonds])))
             atom_colors = {'c': atom_values[atoms],'cmap': cmap,'norm': norm,'plotnonfinite': True}
             cax = ax.inset_axes([0,-0.1-below,1,0.05])
@@ -1145,7 +1298,7 @@ class StrainAnalysis:
                 put(min(low,min(coordinates)-1),max(high,max(coordinates)+1))
 
     def compare_layers(self,name,path,values = 'percent',color = None,limit = None,linewidth = 1.2,cof_linewidth = 2.5,
-                       show_hydrogens = 'True',labelsize = 12,fontsize = 13,mode = None,ranges = None):
+                       show_hydrogens = 'True',labelsize = 12,fontsize = 13,mode = None,ranges = None,weights = None,gradient_range = None):
         """Map the same quantity in the graphene and the COF on one color scale.
 
         The same color means the same value in both layers. The COF is drawn
@@ -1178,7 +1331,7 @@ class StrainAnalysis:
             if label.startswith('strain'):
                 label = label.capitalize()
         bond_values = np.concatenate([layer_values for _,layer_values in layers])
-        cmap,norm,colorbar = self._color_scale(bond_values,color,mode,ranges,limit)
+        cmap,norm,colorbar = self._color_scale(bond_values,color,mode,ranges,limit,None,None,weights,gradient_range)
 
         fig, ax = plt.subplots()
         ax.set_aspect('equal', adjustable='box')
