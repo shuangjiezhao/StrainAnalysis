@@ -219,6 +219,35 @@ sa.add_COF(fig, ax, ['blue', 'lightgrey', 'red'], 'cof_strain', './', values='pe
 
 `'elements'` adds a legend, and a dict such as `{'N': 'orange'}` replaces single colors. A list of colors adds a second colorbar below the map.
 
+## Corrugation over the pores
+`corrugation_analysis` finds the places where graphene bends into the pores of the COF. For each relaxed structure it gives the pore centers, the size of a flat bottom, a fitted surface, and three plots: a contour map, the fit in 3D, and a cross-section through two pores.
+
+```python
+from corrugation_analysis import CorrugationAnalyzer
+
+analyzer = CorrugationAnalyzer(input_path='./input/', output_path='./output/', file_pattern='*.in')
+analyzer.process_all_files()          # prints a table; the numbers are in analyzer.results
+analyzer.create_all_plots()           # or create_contour_plots_only(), create_3d_plots_only(), ...
+```
+
+`run_analysis(input_path=..., output_path=..., **settings)` does the same in one call. Name the files after the pore size, such as `25.in`, to sort them by it. For a structure that is already loaded, `analyzer.analyze(atoms)` returns the numbers.
+
+- **Input:** graphene/COF or graphene/COF/graphene with a cell that repeats along x and y. Layers are separated by their bonds. With two graphene sheets, `configure_analysis(layer='upper')` (default) or `'lower'` selects one.
+- **Heights** are measured from the mean height of the sheet. Up (positive) is from the graphene to the COF, so pores are red in every figure, whatever the layer order in the file. `configure_plots(positive='z')` uses the direction in the file instead: with the COF below the sheet, pores are then negative and blue.
+- **Pores** are connected groups of atoms in the 30 % of the height range closest to the COF. All pores of the cell are used, and a pore may cross the cell boundary.
+- **Fit:** a truncated cone for every pore and its periodic images. `surface_params` holds the height between the pores, and then the depth, width, `plateau_level` and `plateau_radius`. Use `configure_analysis(symmetric_pores=False)` if the cell has pores of different size. R² tells how well this shape describes the sheet.
+- **Flat region:** the bottom is the mean height within `first_radius` (2 Å). From there, rings of `radius_step` (0.5 Å) are added while at least 80 % of their atoms are within `flatness_threshold` (0.02 Å) of the bottom. The search ends half way to the next pore, or at `last_radius`. The radius is accurate to about 1 Å, because atoms are only found at certain distances.
+
+Every smooth pore is level at its center, so check more than one threshold before calling a bottom flat:
+
+```python
+analyzer.scan_thresholds(25.0, [0.01, 0.02, 0.05, 0.1])
+```
+
+If the radius hardly changes, the bottom is flat. In a round bowl it keeps growing with the threshold.
+
+The plots are centered on a pore. All structures of a folder share one color scale. `configure_contour_plots`, `configure_3d_plots` and `configure_cross_plots` set limits and tick intervals, and `configure_contour_plots(ranges=[-1, -0.5, -0.1, 0.1, 0.5, 1])` gives each range of heights its own color. `configure_fonts` sets the font sizes. `print_current_config()` lists all settings.
+
 ## Export the numbers and compare structures
 `export_data` saves the numbers behind the maps as CSV files, for Origin, Excel or your own scripts. `summary` puts several structures in one table. Use one `StrainAnalysis` object per structure, and call `prepare_G` and, or, `prepare_COF` first:
 
@@ -248,6 +277,7 @@ Bonds are found by distance with a generous cutoff: about 2.1 Å for C-C and 1.7
 - Heights with the same sign for every structure, in whichever order the layers were saved
 - Detailed strain mapping in both in-plane and out-of-plane directions
 - Strain tensor of each atom (stretch along x and y, shear)
+- Pore centers, flat regions and corrugation of graphene on a COF
 - Graphene and COF structure manipulation
 - Smooth gradient or fixed color ranges in every map
 - CSV export, and a summary table to compare structures
