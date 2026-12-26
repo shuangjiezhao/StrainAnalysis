@@ -71,3 +71,49 @@ def test_reference_with_other_atoms_is_rejected():
     before, after = relaxed_pair()
     with pytest.raises(ValueError, match="same atoms"):
         StrainAnalysis().flake_generator(after, 2, 2, 1, reference=before[:-1])
+
+
+@pytest.mark.parametrize("wrap_before", [False, True])
+@pytest.mark.parametrize("wrap_after", [False, True])
+def test_sheet_split_by_the_bottom_of_the_cell(wrap_before, wrap_after):
+    """The documented workflow for a rippled sheet at z = 0 under a second layer."""
+    before, _ = relaxed_pair(0.0)
+    before.positions[:, 2] += np.random.default_rng(1).normal(0, 0.02, len(before))
+    top = before.copy()
+    top.positions[:, 2] += 3.4
+    before += top
+    after = before.copy()
+    after.positions += np.random.default_rng(2).normal(0, 0.01, after.positions.shape)
+    expected = after.positions[:72, 2].copy()
+    if wrap_before:
+        before.wrap()
+    if wrap_after:
+        after.wrap()
+
+    sa = StrainAnalysis()
+    layers_before = sa.layer_sep(before, True)
+    layers_after = sa.layer_sep(after, True)
+    assert sa.d_interlayer(*layers_before) == pytest.approx(3.4, abs=0.02)
+    assert_same_shape(layers_before[0], layers_after[0], reference=layers_before[0])
+    flake = sa.flake_generator(layers_after[0], 1, 1, 1, reference=layers_before[0])
+    np.testing.assert_allclose(flake.positions[:, 2], expected, atol=1e-10)
+
+
+def test_layer_sep_keeps_thick_and_unsplit_layers():
+    from ase.build import bulk
+    diamond = bulk("C", cubic=True)
+    raised = graphene(size=(2, 2, 1), vacuum=10)
+    raised.pbc = True
+    raised.positions[:, 2] += 25  # outside the cell, but in one piece
+    for atoms in (diamond, raised):
+        layer, = StrainAnalysis().layer_sep(atoms, True)
+        np.testing.assert_allclose(layer.positions, atoms.positions)
+
+
+def test_warning_points_to_reference():
+    before, after = relaxed_pair()
+    after.wrap()
+    sa = StrainAnalysis()
+    flakes = [sa.flake_generator(layer, 2, 2, 1) for layer in (before, after)]
+    with pytest.warns(UserWarning, match="reference to flake_generator"):
+        sa.prepare_G(*flakes, 0)

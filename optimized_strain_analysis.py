@@ -75,6 +75,7 @@ class StrainAnalysis:
             if peoridicity == True:
                 output_atoms = Atoms(output,pbc = True)
                 output_atoms.set_cell(geometry.get_cell())
+                self._join_across_z(output_atoms)
             else:
                 output_atoms = Atoms(output)
             collection.append(output_atoms)
@@ -85,6 +86,26 @@ class StrainAnalysis:
                 start = max(unassigned)
         return collection
     
+    @staticmethod
+    def _join_across_z(layer):
+        """Join a layer that the cell boundary splits into a bottom and a top part.
+
+        A sheet at z = 0 has some atoms at the top of the cell once a program
+        has wrapped them. Those atoms are moved down by one cell. Only layers
+        thinner than half the cell are changed, others may really be that thick.
+        """
+        height = layer.get_scaled_positions(wrap=False)[:,2]
+        if np.ptp(height) <= 0.5:
+            return
+        wrapped = height % 1
+        levels = np.sort(wrapped)
+        gaps = np.diff(levels)
+        widest = np.argmax(gaps)
+        if gaps[widest] <= 0.5:
+            return
+        joined = np.where(wrapped > levels[widest],wrapped-1,wrapped)
+        layer.positions += np.rint(joined-height)[:,None]*layer.get_cell()[2]
+
     @staticmethod
     def _cells_crossed(str_orig,str_opt):
         """Number of cells (a, b, c) each atom of str_opt was wrapped by.
@@ -195,7 +216,9 @@ class StrainAnalysis:
         if formed or broken:
             warnings.warn(f'{len(formed)} bond(s) formed and {len(broken)} bond(s) broke between the '
                           'two structures; they have no length change. See the bonds_formed and '
-                          'bonds_broken attributes (bonds_formed_cof and bonds_broken_cof for a COF).',
+                          'bonds_broken attributes (bonds_formed_cof and bonds_broken_cof for a COF). '
+                          'If atoms only crossed a cell boundary, pass the original layer as reference '
+                          'to flake_generator.',
                           stacklevel=4)
         return list(opt),list(opt.values()),length_orig,bond_diff,formed,broken
 
