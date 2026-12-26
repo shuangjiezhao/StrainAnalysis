@@ -560,6 +560,7 @@ class StrainAnalysis:
         strain_xx,strain_yy,strain_xy = self.strain_tensor([i for i,_,_ in bonds],vectors_orig,vectors,len(str_opt))
 
         results = {
+            'original': str_orig.copy(),
             'str_opt_x': x,
             'str_opt_y': y,
             'str_opt_z': z,

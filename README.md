@@ -180,6 +180,28 @@ sa.add_COF(fig, ax, ['blue', 'lightgrey', 'red'], 'cof_strain', './', values='pe
 
 `'elements'` adds a legend, and a dict such as `{'N': 'orange'}` replaces single colors. A list of colors adds a second colorbar below the map.
 
+## Export the numbers and compare structures
+`export_data` saves the numbers behind the maps as CSV files, for Origin, Excel or your own scripts. `summary` puts several structures in one table. Use one `StrainAnalysis` object per structure, and call `prepare_G` and, or, `prepare_COF` first:
+
+```python
+from strain_analysis import export_data, summary
+
+export_data(sa_1, 'structure_1', './')   # structure_1_graphene_bonds.csv, structure_1_graphene_atoms.csv, and the same for cof
+rows = summary({'structure 1': sa_1, 'structure 2': sa_2}, './summary.csv')
+```
+
+The folder must already exist. Lengths and positions are in Å, strains in percent, and atoms are counted from 0.
+
+- **Bonds file:** one row per bond, with its two atoms, the length before and after, the change and the strain. `status` is `kept`, `formed` or `broken`.
+- **Atoms file:** one row per atom, with its position before and after, its height as in `out_plane`, and its strain tensor.
+- **Summary:** one row per structure and layer. For the bond length change, the bond strain and each strain tensor component it has `mean`, `mean_abs` (mean of the absolute values, so that stretched and compressed bonds do not cancel), `std` (standard deviation, divided by n), `min` and `max`.
+
+Values that do not exist are empty cells. Bonds that formed or broke have no length change, so they are left out of the statistics and counted in `bonds_formed` and `bonds_broken`. Atoms without a strain tensor are left out too; `atoms_with_strain` says how many remain.
+
+Bonds are found by distance with a generous cutoff: about 2.1 Å for C-C and 1.7 Å for C-H. A bond that is stretched but still shorter than that counts as kept, with a large strain.
+
+**Averages of a flake include its edge.** A flake lacks the bonds across its edge, and its edge atoms have fewer bonds. In the example below, the mean `strain_xx` of the graphene is 0.22 % for the 2 x 2 flake but 0.37 % for the infinite layer. To compare structures, prepare a second object with the periodic layers themselves, for example `sa_cell.prepare_G(layers_before[0], layers_after[0])`, and pass that to `summary`.
+
 ## Key Features
 - Atomic layer separation analysis
 - Interlayer distance calculation, on average or as a map
@@ -188,6 +210,7 @@ sa.add_COF(fig, ax, ['blue', 'lightgrey', 'red'], 'cof_strain', './', values='pe
 - Strain tensor of each atom (stretch along x and y, shear)
 - Graphene and COF structure manipulation
 - Smooth gradient or fixed color ranges in every map
+- CSV export, and a summary table to compare structures
 - Customizable visualization options
 
 ## Installation
