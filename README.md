@@ -75,11 +75,12 @@ sa = StrainAnalysis()
 layers_before = sa.layer_sep(original_structure, True)
 layers_after = sa.layer_sep(optimized_structure, True)
 
-# Generate 2 x 2 flakes of each layer
+# Generate 2 x 2 flakes of each layer. The reference keeps relaxed atoms that
+# crossed a cell boundary next to their original position.
 graphene_before = sa.flake_generator(layers_before[0], 2, 2, 1)
-graphene_after = sa.flake_generator(layers_after[0], 2, 2, 1)
+graphene_after = sa.flake_generator(layers_after[0], 2, 2, 1, reference=layers_before[0])
 cof_before = sa.flake_generator(layers_before[1], 2, 2, 1)
-cof_after = sa.flake_generator(layers_after[1], 2, 2, 1)
+cof_after = sa.flake_generator(layers_after[1], 2, 2, 1, reference=layers_before[1])
 
 # Height (z, in Å) that counts as zero out-of-plane displacement:
 # here, the mean height of the original graphene layer
