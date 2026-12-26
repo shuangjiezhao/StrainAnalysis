@@ -12,6 +12,7 @@ from matplotlib.colors import is_color_like
 from mpl_toolkits.axes_grid1 import make_axes_locatable
 from matplotlib.cm import ScalarMappable
 from ase import build
+from scipy.spatial import cKDTree
 import matplotlib.ticker as ticker
 from matplotlib.collections import LineCollection
 from matplotlib.lines import Line2D
@@ -52,6 +53,11 @@ class StrainAnalysis:
         self.strain_xx_cof = None
         self.strain_yy_cof = None
         self.strain_xy_cof = None
+        #True if align_structures found the layers in reversed order
+        self.flipped = None
+        #mean original z of the prepared layers
+        self.mean_height = None
+        self.mean_height_cof = None
 
     @staticmethod
     def percent_strain(before, after):
@@ -116,10 +122,212 @@ class StrainAnalysis:
         interlayer_d = abs(np.mean(coor_1)-np.mean(coor_2))
         return interlayer_d
     def d_vacuum(self,layer):
-        coor = [i[2] for i in layer.get_positions()]
-        vacuum = abs(np.mean(coor))
-        return vacuum
-    
+        """Mean height of the layer above z = 0, negative for a layer below it."""
+        return np.mean(layer.get_positions()[:,2])
+
+    @staticmethod
+    def _same_atom_order(original,optimized):
+        """Return a copy of optimized whose elements are in the order of original.
+
+        Programs that group atoms by element usually keep the order within each
+        element, so the n-th carbon atom is taken to be the same in both files.
+        """
+        before,after = original.get_atomic_numbers(),optimized.get_atomic_numbers()
+        if not np.array_equal(np.sort(before),np.sort(after)):
+            raise ValueError('original and optimized must contain the same atoms, got '
+                             f'{original.get_chemical_formula()} and {optimized.get_chemical_formula()}')
+        if np.array_equal(before,after):
+            return optimized.copy()
+        order = np.empty(len(before),dtype=int)
+        order[np.argsort(before,kind='stable')] = np.argsort(after,kind='stable')
+        return optimized[order]
+
+    @staticmethod
+    def _orientations(cell_orig,cell_opt):
+        """Yield every way to turn cell_opt so that it fits onto cell_orig.
+
+        Each one is (turned upside down, new cell, rotation), where the rotation
+        may contain a mirror and is applied as positions @ rotation. The file as
+        it is comes first, then the simplest changes.
+        """
+        if np.abs(np.concatenate([cell_orig[:2,2],cell_opt[:2,2]])).max() > 1e-3:
+            raise ValueError('the a and b axes of both structures must lie in the xy plane')
+        flat_orig,flat_opt = cell_orig[:2,:2],cell_opt[:2,:2]
+        if min(abs(np.linalg.det(flat_orig)),abs(np.linalg.det(flat_opt))) < 1e-6:
+            raise ValueError('both structures need a periodic cell')
+
+        in_plane = []
+        #other choices of a and b that describe the same lattice
+        for entries in np.ndindex(5,5,5,5):
+            choice = np.reshape(entries,(2,2))-2
+            if abs(choice[0,0]*choice[1,1]-choice[0,1]*choice[1,0]) != 1:
+                continue
+            axes = choice@flat_opt
+            u,_,vt = np.linalg.svd(axes.T@flat_orig)
+            turn = u@vt
+            #a slightly sheared cell is not a rotated one
+            if np.abs(turn-np.rint(turn)).max() < 0.05:
+                turn = np.rint(turn)
+            #allow the cell to relax by 10 percent
+            if np.linalg.norm(axes@turn-flat_orig) < 0.1*np.linalg.norm(flat_orig):
+                in_plane.append((np.linalg.norm(turn-np.eye(2)),np.abs(choice).sum(),len(in_plane),choice,turn))
+        in_plane.sort(key=lambda option: option[:3])
+
+        for z_sign in (1,-1):
+            for _,_,_,choice,turn in in_plane:
+                rotation = np.zeros((3,3))
+                rotation[:2,:2] = turn
+                rotation[2,2] = z_sign
+                cell = cell_opt@rotation
+                cell[:2] = choice@cell[:2]
+                #let c point to the same side as before
+                if cell[2,2]*cell_orig[2,2] < 0:
+                    cell[2] *= -1
+                yield z_sign < 0,cell,rotation
+
+    @staticmethod
+    def _join_stack(structure):
+        """Return a copy in which the vacuum is not in the middle of the stack.
+
+        The vacuum is the widest gap between atoms along z. If the cell boundary
+        cuts through the stack instead, the part above the vacuum is moved down
+        by one cell.
+        """
+        structure = structure.copy()
+        cell_height = abs(structure.get_cell()[2,2])
+        if not structure.get_pbc()[2] or cell_height < 1e-6 or len(structure) == 0:
+            return structure
+        height = structure.positions[:,2]/structure.get_cell()[2,2]
+        wrapped = height % 1
+        levels = np.sort(wrapped)
+        gaps = np.append(np.diff(levels),levels[0]+1-levels[-1])
+        widest = np.argmax(gaps)
+        if gaps[widest]*cell_height < 6:
+            warnings.warn(f'no vacuum found along z (the widest gap is {gaps[widest]*cell_height:.1f} Å). '
+                          'The order of the layers is taken as it is in the original file.',stacklevel=3)
+            return structure
+        joined = np.where(wrapped > levels[widest],wrapped-1,wrapped)
+        cells = np.rint(joined-height)
+        #leave a stack in place that is already in one piece
+        structure.positions += (cells-cells[0])[:,None]*structure.get_cell()[2]
+        return structure
+
+    def _points_up(self,original,graphene,cof):
+        """Return True if the COF is above the graphene, False if it is below.
+
+        graphene and cof are positions in the list returned by layer_sep, or
+        None to find the layers by their atoms and bonds.
+        """
+        layers = self.layer_sep(original,True)
+        if len(layers) == 1 and graphene is None and cof is None:
+            return True #nothing to compare with, align_structures keeps the file as it is
+        heights = [self.d_vacuum(layer) for layer in layers]
+
+        def is_graphene(layer):
+            neighbors = [len(bonded) for bonded in Analysis(layer).all_bonds[0]]
+            return set(layer.symbols) == {'C'} and np.mean(np.array(neighbors) == 3) > 0.9
+        sheets = [is_graphene(layer) for layer in layers]
+        graphenes = [n for n,sheet in enumerate(sheets) if sheet] if graphene is None else [graphene]
+        cofs = ([n for n,sheet in enumerate(sheets) if not sheet and 'C' in layers[n].symbols and n != graphene]
+                if cof is None else [cof])
+
+        steps = [heights[c]-heights[g] for g in graphenes for c in cofs if c != g]
+        if steps and min(steps) > 0:
+            return True
+        if steps and max(steps) < 0:
+            return False
+        found = ', '.join(f'{n}: {layer.get_chemical_formula()} at z = {height:.1f} Å'
+                          for n,(layer,height) in enumerate(zip(layers,heights)))
+        raise ValueError('cannot tell which side of the graphene the COF is on, so up and down are not '
+                         'defined. Name the two layers, for example align_structures(original, optimized, '
+                         f'graphene=0, cof=1). Layers in the original structure: {found}')
+
+    def align_structures(self,original,optimized,graphene=None,cof=None):
+        """Return copies of both structures in which up means from the graphene to the COF.
+
+        Use it on the complete structures, before layer_sep. The order in which
+        the layers were saved then does not matter: the COF is always above the
+        graphene, so a positive height has the same meaning for every structure.
+
+        First, optimized is turned like original if it was saved upside down.
+        This works for a mirrored z axis and for a structure rotated by 180
+        degrees, and also undoes in-plane rotations, shifts of the whole
+        structure by more than 1 Å, atoms wrapped to the other side of the cell,
+        and atoms grouped by element. Apart from that, the atom order must be
+        the same. The attribute flipped tells whether the two files had their
+        layers in opposite order. After a flip or a shift, atoms that were held
+        fixed during relaxation are put back to their original place, or the
+        center of mass if there are none.
+
+        Then both are mirrored along z if the COF is below the graphene.
+        Graphene is recognised as a sheet of carbon atoms with three bonds each,
+        the COF as any other layer that contains carbon. If that does not fit,
+        pass graphene and cof, the numbers of the two layers in
+        layer_sep(original, True). Other layers can be named in the same way.
+        """
+        original = self._join_stack(original)
+        up = self._points_up(original,graphene,cof)
+        optimized = self._align_to(original,optimized)
+        if not up:
+            middle = (original.positions[:,2].min()+original.positions[:,2].max())/2
+            for structure in (original,optimized):
+                cell = np.array(structure.get_cell())*[1,1,-1]
+                cell[2] *= -1
+                structure.set_cell(cell)
+                structure.positions[:,2] = 2*middle-structure.positions[:,2]
+        return original,optimized
+
+    def _align_to(self,original,optimized):
+        """Return a copy of optimized in the orientation and place of original."""
+        aligned = self._same_atom_order(original,optimized)
+        cell_orig = np.array(original.get_cell())
+        positions = original.get_positions()
+        periodic = original.get_pbc() & optimized.get_pbc()
+        periodic[:2] = True #layers repeat in plane, even if the file does not say so
+        fractions = positions[:,:2]@np.linalg.inv(cell_orig[:2,:2])
+
+        options = []
+        for flipped,cell,rotation in self._orientations(cell_orig,np.array(aligned.get_cell())):
+            #where the atoms would be if only the size of the cell had changed
+            expected = np.column_stack([fractions@cell[:2,:2],positions[:,2]])
+            moved = aligned.get_positions()@rotation-expected
+            lattice = cell if abs(cell[2,2]) > 1e-6 else np.vstack([cell[:2],[0,0,1]])
+            repeat = periodic & (np.abs(cell).sum(axis=1) > 1e-6)
+            def nearest_image(vectors):
+                return vectors-(np.rint(vectors@np.linalg.inv(lattice))*repeat)@lattice
+            moved = nearest_image(moved-moved[0])+nearest_image(moved[0])
+            middle = np.median(moved,axis=0)
+            moved = nearest_image(moved-middle)+nearest_image(middle)
+            misfit = np.sqrt(((moved-moved.mean(axis=0))**2).sum(axis=1).mean())
+            options.append((misfit,flipped,cell,rotation,expected,moved))
+        if not options:
+            raise ValueError('the in-plane cells of the two structures do not match')
+
+        best = min(option[0] for option in options)
+        if best > 1.5:
+            raise ValueError('the atoms of the two structures could not be paired in any orientation '
+                             f'(they differ by {best:.1f} Å on average). Both files must list the same '
+                             'atoms in the same order.')
+        #keep the simplest orientation unless another one is clearly better
+        possible = [option for option in options if option[0] <= 1.5*best+0.1]
+        if len({option[1] for option in possible}) > 1:
+            warnings.warn('cannot tell whether the structure was turned upside down, because it is '
+                          'too flat or too symmetric. It is assumed that it was not.',stacklevel=3)
+        _,self.flipped,cell,rotation,expected,moved = possible[0]
+
+        #atoms held fixed during relaxation have all moved by the same vector
+        same = cKDTree(moved).query_ball_point(moved,1e-3,return_length=True)
+        if same.max() >= max(3,0.05*len(moved)):
+            shift = moved[np.argmax(same)]
+        else:
+            shift = np.average(moved,axis=0,weights=original.get_masses())
+        turned = not np.array_equal(rotation,np.eye(3))
+        if turned or np.linalg.norm(shift) > 1:
+            moved = moved-shift
+        aligned.set_cell(cell)
+        aligned.positions = expected+moved
+        return aligned
+
     def layer_sep(self,geometry,peoridicity): #geometry is Atoms object from ase
         bond_list = Analysis(geometry).all_bonds[0]
         collection = []
@@ -322,17 +530,27 @@ class StrainAnalysis:
             'strain_xy': list(strain_xy),
             'bonds_formed': formed,
             'bonds_broken': broken,
+            'mean_height': self.d_vacuum(str_orig),
         }
         for name,value in results.items():
             setattr(self,name+suffix,value)
 
-    def prepare_G(self,str_orig,str_opt,refernece_d):
-        """Prepare graphene flakes for plotting, with heights measured from refernece_d."""
+    def prepare_G(self,str_orig,str_opt,refernece_d=None):
+        """Prepare graphene flakes for plotting, with heights measured from refernece_d.
+
+        By default, heights are measured from the mean height of str_orig.
+        """
+        if refernece_d is None:
+            refernece_d = self.d_vacuum(str_orig)
         self._prepare(str_orig,str_opt,refernece_d,'')
 
     def prepare_COF(self,str_orig,str_opt):
         """Prepare COF flakes for plotting, with heights measured from the mean height of str_opt."""
         self._prepare(str_orig,str_opt,np.average(str_opt.get_positions()[:,2]),'_cof')
+        if self.mean_height is not None and self.mean_height_cof < self.mean_height:
+            warnings.warn('the COF is below the graphene, so positive heights point away from the COF. '
+                          'Call align_structures on the complete structures first to give up and down '
+                          'the same meaning for every structure.',stacklevel=2)
 
     def _layer(self,layer):
         """Return a function that reads the stored results of 'graphene' or 'cof'."""

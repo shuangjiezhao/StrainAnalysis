@@ -3,6 +3,25 @@
 ## Overview
 The Strain Analysis Toolkit is a powerful Python package designed for in-depth analysis and visualization of structural deformations in 2D materials, such as graphene and Covalent Organic Frameworks (COFs). It provides a comprehensive set of tools to quantify and understand atomic-scale strain, enabling researchers to gain valuable insights into the mechanical behavior of these materials.
 
+## Up and down in the height maps
+**Up (positive) always means from the graphene to the COF.** In the graphene map, positive bonds bulge toward the COF. In the COF map, positive bonds bulge away from the graphene.
+
+Files do not follow such a rule by themselves. One structure may be saved as COF/graphene/other and the next as other/graphene/COF, and a relaxed structure can be reversed by opening it in a viewer and saving it. `align_structures` corrects both cases, so that the same sign has the same meaning for every structure:
+
+```python
+original_structure, optimized_structure = sa.align_structures(original_structure, optimized_structure)
+print(sa.flipped)  # True if the two files had their layers in opposite order
+```
+
+Call it on the complete structures, before `layer_sep`. It finds the vacuum by itself, and also undoes in-plane rotations, atoms wrapped to the other side of the cell, and shifts of the whole structure by more than 1 Å.
+
+- Graphene is recognised as a sheet of carbon atoms with three bonds each, and the COF as any other layer that contains carbon. If the COF could be on either side, or one of the two is missing, you get an error that lists the layers. Name them yourself then, for example `sa.align_structures(original_structure, optimized_structure, graphene=0, cof=1)`. For a stack without graphene, pass the layer below the COF as `graphene`.
+- Both files must list the same atoms in the same order. Grouping the atoms by element is fine if the order within each element is kept. Otherwise you get an error.
+- After a flip or a shift, atoms that were held fixed during relaxation are put back to their original place. If there are none, the center of mass is, because a free relaxation does not move it.
+- A single flat layer looks the same from both sides. You then get a warning, and the structure is not turned.
+
+`prepare_G` measures heights from the mean height of the original graphene, so you do not need to give it a reference height. You can still pass your own as the third argument.
+
 ## Bonds that form or break
 Bonds before and after relaxation are paired by atom and periodic image, so both structures must list the same atoms in the same order. If a bond exists on only one side, `prepare_G` and `prepare_COF` give a warning and list it as `(i, j, cell_offset)`:
 
@@ -94,6 +113,7 @@ sa.add_COF(fig, ax, ['blue', 'lightgrey', 'red'], 'cof_strain', './', values='pe
 ## Key Features
 - Atomic layer separation analysis
 - Interlayer distance calculation
+- Heights with the same sign for every structure, in whichever order the layers were saved
 - Detailed strain mapping in both in-plane and out-of-plane directions
 - Strain tensor of each atom (stretch along x and y, shear)
 - Graphene and COF structure manipulation
@@ -143,6 +163,11 @@ optimized_structure.positions[:, 2] += 0.3 * np.cos(phase)
 # Initialize strain analysis
 sa = StrainAnalysis()
 
+# Turn both structures so that the COF is above the graphene, in whichever
+# order the layers were saved. Positive heights then point toward the COF.
+original_structure, optimized_structure = sa.align_structures(original_structure, optimized_structure)
+print("Layers were reversed:", sa.flipped)
+
 # Separate layers (here index 0 is the graphene and index 1 the COF)
 layers_before = sa.layer_sep(original_structure, True)
 layers_after = sa.layer_sep(optimized_structure, True)
@@ -154,12 +179,9 @@ graphene_after = sa.flake_generator(layers_after[0], 2, 2, 1, reference=layers_b
 cof_before = sa.flake_generator(layers_before[1], 2, 2, 1)
 cof_after = sa.flake_generator(layers_after[1], 2, 2, 1, reference=layers_before[1])
 
-# Height (z, in Å) that counts as zero out-of-plane displacement:
-# here, the mean height of the original graphene layer
-reference_distance = sa.d_vacuum(layers_before[0])
-
-# Prepare the graphene data (needed by out_plane and in_plane)
-sa.prepare_G(graphene_before, graphene_after, reference_distance)
+# Prepare the graphene data (needed by out_plane and in_plane).
+# Heights are measured from the mean height of the original graphene layer.
+sa.prepare_G(graphene_before, graphene_after)
 
 # Prepare the COF data (needed by add_COF and layer='cof')
 sa.prepare_COF(cof_before, cof_after)
