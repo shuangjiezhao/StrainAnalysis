@@ -132,6 +132,7 @@ class StrainAnalysis:
             if peoridicity == True:
                 output_atoms = Atoms(output,pbc = True)
                 output_atoms.set_cell(geometry.get_cell())
+                self._join_across_z(output_atoms)
             else:
                 output_atoms = Atoms(output)
             collection.append(output_atoms)
@@ -142,13 +143,65 @@ class StrainAnalysis:
                 start = max(unassigned)
         return collection
     
-    def flake_generator(self,geometry,x,y,z):
+    @staticmethod
+    def _join_across_z(layer):
+        """Join a layer that the cell boundary splits into a bottom and a top part.
+
+        A sheet at z = 0 has some atoms at the top of the cell once a program
+        has wrapped them. Those atoms are moved down by one cell. Only layers
+        thinner than half the cell are changed, others may really be that thick.
+        """
+        height = layer.get_scaled_positions(wrap=False)[:,2]
+        if np.ptp(height) <= 0.5:
+            return
+        wrapped = height % 1
+        levels = np.sort(wrapped)
+        gaps = np.diff(levels)
+        widest = np.argmax(gaps)
+        if gaps[widest] <= 0.5:
+            return
+        joined = np.where(wrapped > levels[widest],wrapped-1,wrapped)
+        layer.positions += np.rint(joined-height)[:,None]*layer.get_cell()[2]
+
+    @staticmethod
+    def _cells_crossed(str_orig,str_opt):
+        """Number of cells (a, b, c) each atom of str_opt was wrapped by.
+
+        Counted relative to the first atom, so that a rigid translation does
+        not matter. Zero along axes that are not periodic in both structures.
+        """
+        periodic = str_orig.get_pbc() & str_opt.get_pbc()
+        if not periodic.any() or len(str_opt) == 0:
+            return np.zeros((len(str_opt),3),dtype=int)
+        shift = (str_opt.get_scaled_positions(wrap=False)
+                 -str_orig.get_scaled_positions(wrap=False))
+        return np.rint((shift-shift[0])*periodic).astype(int)
+
+    def flake_generator(self,geometry,x,y,z,reference=None):
+        """Repeat a periodic layer x, y and z times and return it as a finite flake.
+
+        For a relaxed layer, pass the original layer as reference. Atoms that
+        were moved to the opposite side of the cell are then put back next to
+        their original position, so that both flakes have the same shape.
+        """
+        if reference is not None:
+            if len(reference) != len(geometry):
+                raise ValueError('geometry and reference must contain the same atoms in the same order, '
+                                 f'got {len(geometry)} and {len(reference)} atoms')
+            geometry = geometry.copy()
+            geometry.positions -= self._cells_crossed(reference,geometry)@geometry.get_cell()
+            #then move the whole layer to the periodic image closest to reference
+            if len(geometry) > 0:
+                periodic = geometry.get_pbc() & reference.get_pbc()
+                drift = (geometry.get_scaled_positions(wrap=False)
+                         -reference.get_scaled_positions(wrap=False)).mean(axis=0)
+                geometry.positions -= np.rint(drift*periodic)@geometry.get_cell()
         #Atoms.center(geometry)
         P = np.zeros([3,3])
         P[0][0] = x
         P[1][1] = y
         P[2][2] = z
-        supercell = ase.build.make_supercell(geometry,P)
+        supercell = ase.build.make_supercell(geometry,P,wrap=False)
         supercell.set_pbc(False)
         supercell.set_cell(None)
         return supercell
@@ -203,13 +256,7 @@ class StrainAnalysis:
         if len(str_orig) != len(str_opt):
             raise ValueError('str_orig and str_opt must contain the same atoms in the same order, '
                              f'got {len(str_orig)} and {len(str_opt)} atoms')
-        wraps = np.zeros((len(str_opt),3),dtype=int)
-        periodic = str_orig.get_pbc() & str_opt.get_pbc()
-        if periodic.any() and len(str_opt) > 0:
-            shift = (str_opt.get_scaled_positions(wrap=False)
-                     -str_orig.get_scaled_positions(wrap=False))
-            #relative to one atom, so that a rigid translation does not matter
-            wraps = np.rint((shift-shift[0])*periodic).astype(int)
+        wraps = self._cells_crossed(str_orig,str_opt)
 
         orig = self._bonds(str_orig,np.zeros_like(wraps))
         opt = self._bonds(str_opt,wraps)
@@ -227,7 +274,9 @@ class StrainAnalysis:
         if formed or broken:
             warnings.warn(f'{len(formed)} bond(s) formed and {len(broken)} bond(s) broke between the '
                           'two structures; they have no length change. See the bonds_formed and '
-                          'bonds_broken attributes (bonds_formed_cof and bonds_broken_cof for a COF).',
+                          'bonds_broken attributes (bonds_formed_cof and bonds_broken_cof for a COF). '
+                          'If atoms only crossed a cell boundary, pass the original layer as reference '
+                          'to flake_generator.',
                           stacklevel=4)
         return list(opt),list(opt.values()),vectors_orig,length_orig,bond_diff,formed,broken
 
