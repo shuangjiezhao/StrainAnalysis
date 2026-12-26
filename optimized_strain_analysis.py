@@ -519,24 +519,31 @@ class StrainAnalysis:
         return supercell
     
     def mirror(self,geometry,plane):
-        positions = geometry.get_positions()
-        x = list(map(lambda x:x[0],positions))
-        y = list(map(lambda y:y[1],positions))
-        z = list(map(lambda z:z[2],positions))
-        x_mean = np.mean(x)
-        y_mean = np.mean(y)
-        z_mean = np.mean(z)
-        if plane == 'xy':
-            new_positions = list(map(lambda coor:[coor[0],coor[1],2*z_mean-coor[2]],positions))
-            geometry.positions = new_positions
-        if plane == 'xz':
-            new_positions = list(map(lambda coor:[coor[0],2*y_mean-coor[1],coor[2]],positions))
-            geometry.positions = new_positions
-        if plane == 'yz':
-            new_positions = list(map(lambda coor:[2*x_mean-coor[0],coor[1],coor[2]],positions))
-            geometry.positions = new_positions
-        return 
-    
+        """Mirror geometry in place through its center, at the plane 'xy', 'xz' or 'yz'.
+
+        The cell is mirrored as well, because the mirrored atoms repeat with the
+        mirrored cell. Where that describes the lattice in nearly the same way
+        as before, such as for graphene with a along x, the cell vectors keep
+        their directions.
+        """
+        axes = {'xy': 2, 'xz': 1, 'yz': 0}
+        if plane not in axes:
+            raise ValueError(f"plane must be 'xy', 'xz' or 'yz', got {plane!r}")
+        axis = axes[plane]
+        geometry.positions[:,axis] = 2*geometry.positions[:,axis].mean()-geometry.positions[:,axis]
+
+        cell = np.array(geometry.get_cell().complete())
+        mirrored = cell.copy()
+        mirrored[:,axis] *= -1
+        #the mirrored cell vectors, counted in the old ones
+        steps = mirrored@np.linalg.inv(cell)
+        whole = np.rint(steps)
+        if np.abs(steps-whole).max() < 0.1 and abs(round(np.linalg.det(whole))) == 1:
+            mirrored = np.linalg.inv(whole)@mirrored
+        #directions without a cell vector stay without one
+        mirrored[~np.array(geometry.get_cell()).any(axis=1)] = 0
+        geometry.set_cell(mirrored)
+
     def _bonds(self,geometry,wraps):
         """Return {(i, j, image): bond vector} for all bonds, in both directions.
 

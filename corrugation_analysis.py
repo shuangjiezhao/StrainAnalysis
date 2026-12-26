@@ -36,6 +36,7 @@ PORE_LINK = 2.6       # Å; joins atoms of one pore, a little more than the seco
 FLAT_SHEET = 0.01     # Å; a sheet with a smaller height range has no pores
 FLAT_SHARE = 0.8      # share of the atoms of a ring that must be at the height of the pore bottom
 RING_ATOMS = 6        # graphene has empty rings, so rings are widened until they hold this many atoms
+LEVEL_SPREAD = 1.0    # Å; atoms at more similar distances from the center cannot show that a bottom is level
 CENTER_SHIFT = 1.5    # Å; how far the fit may move a pore center along x and y
 
 
@@ -324,6 +325,9 @@ class CorrugationAnalyzer:
         distances are the in-plane distances of the atoms to the center. The bottom of the pore is
         the mean height within first_radius. From there, rings of radius_step are added while at
         least 80 % of their atoms are within threshold of the bottom. limit is the largest radius.
+
+        A center in the middle of a hexagon has six atoms within first_radius, all 1.42 Å away. They
+        have the same height in a round bowl too, so the next ring must be level as well.
         """
         config = self.analysis_config
         threshold = config.flatness_threshold if threshold is None else threshold
@@ -338,8 +342,7 @@ class CorrugationAnalyzer:
         region = {'bottom': bottom, 'radius': 0.0, 'n_atoms': 0, 'is_flat': False, 'reached_limit': False}
         if level[:start].mean() < FLAT_SHARE:
             return region
-        region['is_flat'] = True
-        outer = config.first_radius
+        first, outer = start, config.first_radius
         while start < end:
             outer += config.radius_step
             stop = min(np.searchsorted(distances, outer, side='right'), end)
@@ -348,6 +351,9 @@ class CorrugationAnalyzer:
             if level[start:stop].mean() < FLAT_SHARE:
                 break
             start = stop
+        if start == first and distances[first - 1] - distances[0] < LEVEL_SPREAD:
+            return region
+        region['is_flat'] = True
         region['reached_limit'] = bool(start >= end)
         region['radius'] = float(distances[:start][level[:start]].max())
         region['n_atoms'] = int(level[:start].sum())

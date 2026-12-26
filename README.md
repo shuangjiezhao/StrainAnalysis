@@ -18,6 +18,7 @@ Call it on the complete structures, before `layer_sep`. It finds the vacuum by i
 - Graphene is recognised as a sheet of carbon atoms with three bonds each, and the COF as any other layer that contains carbon. If the COF could be on either side, or one of the two is missing, you get an error that lists the layers. Name them yourself then, for example `sa.align_structures(original_structure, optimized_structure, graphene=0, cof=1)`. For a stack without graphene, pass the layer below the COF as `graphene`.
 - Both files must list the same atoms in the same order. Grouping the atoms by element is fine if the order within each element is kept. Otherwise you get an error.
 - After a flip or a shift, atoms that were held fixed during relaxation are put back to their original place. If there are none, the center of mass is, because a free relaxation does not move it.
+- Leave out `sa.mirror(layer, 'xy')` from earlier scripts. It would turn the heights around again, while the label still says graphene to COF.
 - A single flat layer looks the same from both sides. You then get a warning, and the structure is not turned.
 
 `prepare_G` measures heights from the mean height of the original graphene, so you do not need to give it a reference height. You can still pass your own as the third argument.
@@ -236,7 +237,7 @@ analyzer.create_all_plots()           # or create_contour_plots_only(), create_3
 - **Heights** are measured from the mean height of the sheet. Up (positive) is from the graphene to the COF, so pores are red in every figure, whatever the layer order in the file. `configure_plots(positive='z')` uses the direction in the file instead: with the COF below the sheet, pores are then negative and blue.
 - **Pores** are connected groups of atoms in the 30 % of the height range closest to the COF. All pores of the cell are used, and a pore may cross the cell boundary.
 - **Fit:** a truncated cone for every pore and its periodic images. `surface_params` holds the height between the pores, and then the depth, width, `plateau_level` and `plateau_radius`. Use `configure_analysis(symmetric_pores=False)` if the cell has pores of different size. R² tells how well this shape describes the sheet.
-- **Flat region:** the bottom is the mean height within `first_radius` (2 Å). From there, rings of `radius_step` (0.5 Å) are added while at least 80 % of their atoms are within `flatness_threshold` (0.02 Å) of the bottom. The search ends half way to the next pore, or at `last_radius`. The radius is accurate to about 1 Å, because atoms are only found at certain distances.
+- **Flat region:** the bottom is the mean height within `first_radius` (2 Å). From there, rings of `radius_step` (0.5 Å) are added while at least 80 % of their atoms are within `flatness_threshold` (0.02 Å) of the bottom. The search ends half way to the next pore, or at `last_radius`. The radius is accurate to about 1 Å, because atoms are only found at certain distances. If the pore center is in the middle of a hexagon, the second ring of atoms (2.84 Å) must be level too, because the first six atoms have the same height in every round bowl. If the atoms scatter by about as much as the threshold, a flat bottom is reported as not flat, so use a larger threshold then.
 
 Every smooth pore is level at its center, so check more than one threshold before calling a bottom flat:
 
