@@ -389,6 +389,9 @@ class StrainAnalysis:
     def add_COF(self,fig,ax,color,name,path,show_atoms = 'False',clear_after = 'True',transparancy = 0.7,zorder = 10,linewidth = 0.5):
         ax2 = fig.add_subplot(111,sharex = ax, sharey = ax)
         ax2.set_position(ax.get_position())
+        # Follow the map's colorbar layout and aspect so both layers share one scale
+        ax2.set_axes_locator(ax.get_axes_locator())
+        ax2.set_aspect('equal', adjustable='box')
         ax2.patch.set_visible(False)
         for i in range(len(self.bondlist_left_coor_x_cof)):
             ax2.plot([self.bondlist_left_coor_x_cof[i],self.bondlist_right_coor_x_cof[i]],[self.bondlist_left_coor_y_cof[i],self.bondlist_right_coor_y_cof[i]],linewidth=linewidth,c=color,alpha = transparancy,zorder = zorder)
