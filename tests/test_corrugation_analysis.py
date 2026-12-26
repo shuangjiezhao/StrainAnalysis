@@ -133,6 +133,23 @@ def test_a_round_bowl_is_not_flat():
     assert radii[0] == 0 and radii[1] < radii[2]
 
 
+@pytest.mark.parametrize('site', [(6, 6), (6 + 1 / 3, 6 + 2 / 3), (6 + 2 / 3, 6 + 1 / 3), (6.5, 6)])
+@pytest.mark.parametrize('width', [2, 4])
+def test_a_round_bowl_is_not_flat_wherever_its_center_is(site, width):
+    """The six atoms around the middle of a hexagon have the same height in every round bowl."""
+    stack, _ = sandwich([((site[0] / 12, site[1] / 12), cone(1, 0, width))])
+    result = CorrugationAnalyzer().analyze(stack)
+    assert not result['has_flat_regions']
+    assert result['flat_regions'][0]['radius'] == 0
+
+
+def test_a_flat_bottom_around_the_middle_of_a_hexagon_is_flat():
+    for site in ((6, 6), (6 + 1 / 3, 6 + 2 / 3), (6 + 2 / 3, 6 + 1 / 3)):
+        stack, _ = sandwich([((site[0] / 12, site[1] / 12), cone(1, 5, 2))])
+        region = CorrugationAnalyzer().analyze(stack)['flat_regions'][0]
+        assert region['is_flat'] and region['radius'] == pytest.approx(5, abs=1)
+
+
 def test_noise_below_the_threshold_keeps_the_flat_region():
     stack, centers = sandwich([((0.5, 0.5), cone(1.3, 6, 2.5))], noise=0.005)
     result = CorrugationAnalyzer().analyze(stack)
