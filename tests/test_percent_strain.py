@@ -108,7 +108,7 @@ def test_in_plane_rejects_unknown_unit():
 def test_out_plane_label_stays_in_angstrom():
     sa = prepared(flake(), flake())
     fig, _ = sa.out_plane(["blue", "red"], vmin=-1, vmax=1)
-    assert colorbar_label(fig) == "\u0394d / $\\AA$"
+    assert colorbar_label(fig).startswith("Graphene height / $\\AA$\n")
     fig.canvas.draw()
 
 

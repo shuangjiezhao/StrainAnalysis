@@ -1,17 +1,27 @@
 from ase import Atoms
 import ase
+from ase.data import atomic_numbers
+from ase.data.colors import jmol_colors
 from ase.geometry.analysis import Analysis
 from ase.neighborlist import build_neighbor_list
 import matplotlib.pyplot as plt
 import numpy as np
 from  matplotlib.colors import LinearSegmentedColormap
 from  matplotlib.colors import Normalize
+from matplotlib.colors import is_color_like
 from mpl_toolkits.axes_grid1 import make_axes_locatable
 from matplotlib.cm import ScalarMappable
 from ase import build
 import matplotlib.ticker as ticker
 from matplotlib.collections import LineCollection
+from matplotlib.lines import Line2D
+from matplotlib.patches import PathPatch
+from matplotlib.path import Path
+from matplotlib.patheffects import withStroke
 import warnings
+
+#blue for negative, grey for zero, red for positive; also distinct for color-blind readers
+DIVERGING = ('#1757ac','0.8','#c8102e')
 
 class StrainAnalysis:
     def __init__(self):
@@ -306,6 +316,7 @@ class StrainAnalysis:
             'bond_diff': bond_diff,
             'bond_strain': list(self.percent_strain(length_orig,length_opt)),
             'bond_atoms': [(i,j) for i,j,_ in bonds],
+            'symbols': str_opt.get_chemical_symbols(),
             'strain_xx': list(strain_xx),
             'strain_yy': list(strain_yy),
             'strain_xy': list(strain_xy),
@@ -333,11 +344,60 @@ class StrainAnalysis:
             raise ValueError(f'call {prepare} before drawing the {layer} layer')
         return lambda name: getattr(self,name+suffix)
 
-    def out_plane(self, color, transparency=0.7, linewidth=0.5, vmin=None, vmax=None, labelsize=14, fontsize=16, colorbar_tick_locator=0.1, layer='graphene'):
+    @staticmethod
+    def _largest(values):
+        """Largest absolute value, for a color scale centered on zero; 1 if there is none."""
+        values = np.abs(np.asarray(values, dtype=float))
+        values = values[~np.isnan(values)]
+        largest = values.max() if len(values) else 0
+        return float(largest) if largest > 1e-6 else 1.0 # no change beyond rounding errors
+
+    @staticmethod
+    def _extend(values, vmin, vmax):
+        """Which ends of the colorbar get an arrow, because values lie beyond them."""
+        values = np.asarray(values, dtype=float)
+        margin = 1e-9 * max(abs(vmin), abs(vmax))
+        below, above = np.any(values < vmin - margin), np.any(values > vmax + margin)
+        return {(True, True): 'both', (True, False): 'min', (False, True): 'max'}.get((bool(below), bool(above)), 'neither')
+
+    def _up(self):
+        """Direction of positive heights, for the label of a height map."""
+        graphene, cof = getattr(self, 'mean_height', None), getattr(self, 'mean_height_cof', None)
+        if graphene is not None and cof is not None and cof > graphene:
+            return 'up (+) = graphene to COF'
+        return 'up (+) = larger z'
+
+    @staticmethod
+    def common_limit(analyses, values='height'):
+        """Largest value in several structures, to give all their maps one color scale.
+
+        analyses is a list of StrainAnalysis objects after prepare_G and, or,
+        prepare_COF. values is the quantity, as in compare_layers. Pass the
+        result as limit to out_plane, compare_layers or add_COF.
+        """
+        found = []
+        for analysis in analyses:
+            for layer, suffix in (('graphene', ''), ('cof', '_cof')):
+                if getattr(analysis, 'bond_diff' + suffix, None) is not None:
+                    atom_values, bond_values, _ = analysis._layer_values(layer, values)
+                    found += [atom_values, bond_values]
+                    if values == 'height': # compare_layers measures from the mean of the layer
+                        found += [atom_values - atom_values.mean(), bond_values - atom_values.mean()]
+        if not found:
+            raise ValueError('call prepare_G or prepare_COF for the structures first')
+        return StrainAnalysis._largest(np.concatenate(found))
+
+    def out_plane(self, color=DIVERGING, transparency=0.7, linewidth=0.5, vmin=None, vmax=None, labelsize=14, fontsize=16, colorbar_tick_locator=0.1, layer='graphene', limit=None):
         """Map the height of the atoms and bonds in Å.
 
         layer='graphene' (default) measures heights from the reference given to
         prepare_G, layer='cof' from the mean height of the COF.
+
+        The first color means down and the last one up. The scale runs from
+        -limit to limit, so the middle color is always height zero. limit is the
+        largest height of the layer by default. Give the same limit to the maps
+        of different structures, so that a color means the same height in all of
+        them (see common_limit). vmin and vmax set an uneven scale instead.
         """
         data = self._layer(layer)
         # Convert bond coordinates to segments format for LineCollection
@@ -351,11 +411,20 @@ class StrainAnalysis:
         ])
         
         # Set up color mapping
-        if vmin is None:
-            vmin = min(data('bond_z_change'))
-        if vmax is None:
-            vmax = max(data('bond_z_change'))
-            
+        heights = np.concatenate([data('z_change'), data('bond_z_change')])
+        if vmin is None and vmax is None:
+            if limit is None:
+                limit = self._largest(heights)
+                if abs(np.mean(heights)) > 0.5 and np.ptp(heights) < 0.2 * limit:
+                    warnings.warn(f'all heights of the {layer} layer are about {np.mean(heights):.2f} Å, so its '
+                                  'corrugation is hard to see; check the reference height given to prepare_G',
+                                  stacklevel=2)
+            vmin, vmax = -limit, limit
+        elif limit is not None:
+            raise ValueError('give either limit or vmin and vmax, not both')
+        vmin = min(data('bond_z_change')) if vmin is None else vmin
+        vmax = max(data('bond_z_change')) if vmax is None else vmax
+
         cmap = LinearSegmentedColormap.from_list('rgba', color, N=256)
         norm = Normalize(vmin=vmin, vmax=vmax)
         
@@ -368,7 +437,7 @@ class StrainAnalysis:
         ax.add_collection(lc)
         
         # Plot atoms using scatter (more efficient than multiple plot calls)
-        scatter = ax.scatter(data('str_opt_x'), data('str_opt_y'), s=1, 
+        ax.scatter(data('str_opt_x'), data('str_opt_y'), s=1,
                            c=data('z_change'), cmap=cmap, alpha=transparency,
                            vmin=vmin, vmax=vmax, zorder=5)
         
@@ -379,14 +448,15 @@ class StrainAnalysis:
         # Add colorbar
         divider = make_axes_locatable(ax)
         cax = divider.append_axes("right", size="5%", pad="3%")
-        cb = plt.colorbar(scatter, cax=cax)
+        # The bar shows the full colors of the bonds, without the transparency of the atoms
+        cb = plt.colorbar(ScalarMappable(norm=norm, cmap=cmap), cax=cax, extend=self._extend(heights, vmin, vmax))
         cb.locator = ticker.MultipleLocator(base=colorbar_tick_locator)
         cb.update_ticks()
         cb.ax.tick_params(labelsize=labelsize)
         if str(layer).lower() == 'cof':
-            cb.set_label('Height from COF mean / $\\AA$', fontsize=fontsize)
+            cb.set_label('Height from COF mean / $\\AA$\n' + self._up(), fontsize=fontsize)
         else:
-            cb.set_label('\u0394d / $\\AA$', fontsize=fontsize)
+            cb.set_label('Graphene height / $\\AA$\n' + self._up(), fontsize=fontsize)
         cb.ax.yaxis.set_ticks_position('right')
         
         ax.set_xticks([])
@@ -516,18 +586,212 @@ class StrainAnalysis:
         return fig, ax
 
 #plot COF frame on top of graphene
-    def add_COF(self,fig,ax,color,name,path,show_atoms = 'False',clear_after = 'True',transparancy = 0.7,zorder = 10,linewidth = 0.5):
-        ax2 = fig.add_subplot(111,sharex = ax, sharey = ax)
-        ax2.set_position(ax.get_position())
-        # Follow the map's colorbar layout and aspect so both layers share one scale
-        ax2.set_axes_locator(ax.get_axes_locator())
-        ax2.set_aspect('equal', adjustable='box')
-        ax2.patch.set_visible(False)
-        for i in range(len(self.bondlist_left_coor_x_cof)):
-            ax2.plot([self.bondlist_left_coor_x_cof[i],self.bondlist_right_coor_x_cof[i]],[self.bondlist_left_coor_y_cof[i],self.bondlist_right_coor_y_cof[i]],linewidth=linewidth,c=color,alpha = transparancy,zorder = zorder)
-        if show_atoms == 'True':
-            ax2.scatter(self.str_opt_x_cof, self.str_opt_y_cof,s=1,c=color,alpha = transparancy,zorder = zorder)
+    def add_COF(self,fig,ax,color,name,path,show_atoms = 'False',clear_after = 'True',transparancy = 1,zorder = 10,linewidth = 1.5,
+                outline = 1,outline_color = None,atom_size = None,show_hydrogens = 'True',values = 'height',limit = None,
+                labelsize = 12,fontsize = 13):
+        """Draw the COF on top of a graphene map and save the figure as path + name + '.png'.
+
+        color sets how the COF is drawn:
+        - one color, such as 'black'
+        - 'elements' colors the COF by chemical element and adds a legend.
+          A dict such as {'N': 'orange'} does the same with your own colors
+        - a list of colors, such as ['blue', 'lightgrey', 'red'], maps values of
+          the COF itself and adds a second colorbar below the map. This is clearest
+          over a map in greys. To see the same quantity in both layers on one
+          color scale, use compare_layers instead
+
+        values selects what a list of colors shows: 'height' (from the COF mean,
+        in Å), 'angstrom' or 'percent' (bond length change), or 'xx', 'yy' or
+        'xy' (strain tensor, in percent). The scale runs from -limit to limit, by
+        default the largest value in the COF.
+
+        outline is the width in points of the border that separates the COF
+        from the map; 0 removes it. outline_color is white by default, and black
+        for a list of colors. atom_size is the marker area in points^2.
+        The view grows to show the whole COF, unless you zoomed in on the map.
+        """
+        data = self._layer('cof')
+        show_atoms,clear_after,show_hydrogens = (str(flag) == 'True' for flag in (show_atoms,clear_after,show_hydrogens))
+        by_element = isinstance(color,dict) or (isinstance(color,str) and color == 'elements')
+        by_value = not by_element and not is_color_like(color)
+        if outline_color is None:
+            outline_color = 'black' if by_value else 'white'
+        if atom_size is None:
+            atom_size = (2.5*linewidth)**2
+
+        symbols = np.array(data('symbols'))
+        atoms = np.array([show_hydrogens or symbol != 'H' for symbol in symbols],dtype=bool)
+        pairs = np.array(data('bond_atoms'),dtype=int).reshape(-1,2)
+        bonds = atoms[pairs].all(axis=1)
+        x,y = np.array(data('str_opt_x'))[atoms],np.array(data('str_opt_y'))[atoms]
+        left = np.column_stack([data('bondlist_left_coor_x'),data('bondlist_left_coor_y')])[bonds]
+        right = np.column_stack([data('bondlist_right_coor_x'),data('bondlist_right_coor_y')])[bonds]
+
+        def frame(width,frame_color,order):
+            #one path for all bonds, so that transparent bonds do not add up where they meet
+            codes = np.tile([Path.MOVETO,Path.LINETO],len(left))
+            path_all = Path(np.stack([left,right],axis=1).reshape(-1,2),codes)
+            return ax.add_patch(PathPatch(path_all,fill=False,edgecolor=frame_color,linewidth=width,
+                                          capstyle='round',alpha=transparancy,zorder=order))
+
+        def half_bonds(**colors):
+            #each bond is stored in both directions, so every atom draws its own half
+            return ax.add_collection(LineCollection(np.stack([left,(left+right)/2],axis=1),linewidths=linewidth,
+                                                    capstyle='round',alpha=transparancy,zorder=zorder,**colors),autolim=False)
+
+        view = ax.get_xlim(),ax.get_ylim()
+        self._show_cof(ax,x,y)
+        map_label = None
+        added = []
+        if outline > 0:
+            added.append(frame(linewidth+2*outline,outline_color,zorder-0.02))
+            if show_atoms:
+                added.append(ax.scatter(x,y,s=(atom_size**0.5+2*outline)**2,color=outline_color,linewidths=0,
+                                        alpha=transparancy,zorder=zorder-0.02))
+
+        if by_element:
+            palette = {symbol: self._element_color(symbol) for symbol in sorted(set(symbols[atoms]))}
+            if isinstance(color,dict):
+                palette.update((symbol,c) for symbol,c in color.items() if symbol in palette)
+            added.append(half_bonds(colors=[palette[symbol] for symbol in symbols[pairs[bonds,0]]]))
+            atom_colors = {'color': [palette[symbol] for symbol in symbols[atoms]]}
+            handles = [Line2D([],[],linestyle='',marker='o',color=c,label=symbol) for symbol,c in palette.items()]
+            #keep a legend that is already on the map
+            previous = ax.get_legend()
+            legend = ax.legend(handles=handles,loc='upper center',bbox_to_anchor=(0.5,-0.02),ncol=max(len(handles),1),
+                               frameon=False,fontsize=labelsize,title='COF',title_fontsize=fontsize)
+            if previous is not None:
+                ax.add_artist(previous)
+            added.append(legend)
+        elif by_value:
+            atom_values,bond_values,label = self._layer_values('cof',values)
+            label = 'COF '+label+('\n'+self._up() if values == 'height' else '')
+            shown = np.concatenate([atom_values[atoms],bond_values[bonds]])
+            limit = self._largest(shown) if limit is None else limit
+            norm = Normalize(vmin=-limit,vmax=limit)
+            cmap = LinearSegmentedColormap.from_list('rgba',color,N=256).with_extremes(bad='0.6')
+            added.append(half_bonds(cmap=cmap,norm=norm,array=np.ma.masked_invalid(bond_values[bonds])))
+            atom_colors = {'c': atom_values[atoms],'cmap': cmap,'norm': norm,'plotnonfinite': True}
+            cax = ax.inset_axes([0,-0.1,1,0.05])
+            cb = fig.colorbar(ScalarMappable(norm=norm,cmap=cmap),cax=cax,orientation='horizontal',extend=self._extend(shown,-limit,limit))
+            cb.ax.tick_params(labelsize=labelsize)
+            cb.set_label(label,fontsize=fontsize)
+            added.append(cax)
+            #name the layer on the colorbar of the map as well
+            if len(fig.axes) > 1 and fig.axes[1].get_ylabel():
+                map_label = fig.axes[1].yaxis.label
+                map_text = map_label.get_text()
+                if not map_text.startswith('Graphene'):
+                    map_label.set_text('Graphene '+map_text)
+        else:
+            added.append(frame(linewidth,color,zorder))
+            atom_colors = {'color': color}
+        if show_atoms:
+            added.append(ax.scatter(x,y,s=atom_size,linewidths=0,alpha=transparancy,zorder=zorder+0.01,**atom_colors))
+
         fig.savefig(f'{path}{name}.png',dpi = 600, bbox_inches = 'tight')
-        if clear_after == 'True':
-            ax2.cla()
+        if clear_after:
+            for artist in added:
+                artist.remove()
+            if map_label is not None:
+                map_label.set_text(map_text)
+            ax.set_xlim(view[0])
+            ax.set_ylim(view[1])
         return
+
+    def _show_cof(self,ax,x,y):
+        """Extend the view to atoms at x and y if it shows all of the graphene (no zoom)."""
+        if not len(x) or getattr(self,'bond_diff',None) is None:
+            return
+        for coordinates,graphene,get,put in ((x,self.str_opt_x,ax.get_xlim,ax.set_xlim),
+                                             (y,self.str_opt_y,ax.get_ylim,ax.set_ylim)):
+            low,high = get()
+            if low <= min(graphene) and high >= max(graphene):
+                put(min(low,min(coordinates)-1),max(high,max(coordinates)+1))
+
+    def compare_layers(self,name,path,values = 'percent',color = DIVERGING,limit = None,linewidth = 1.2,cof_linewidth = 2.5,
+                       show_hydrogens = 'True',labelsize = 12,fontsize = 13):
+        """Map the same quantity in the graphene and the COF on one color scale.
+
+        The same color means the same value in both layers. The COF is drawn
+        on top with thicker bonds and a black border. Call prepare_G and
+        prepare_COF first. The figure is saved as path + name + '.png'.
+
+        values is 'percent' or 'angstrom' (bond length change), 'xx', 'yy' or
+        'xy' (strain tensor, in percent) or 'height' (from the mean height of
+        each layer, in Å). The scale runs from -limit to limit, by default the
+        largest value of the two layers. Give the same limit to the figures of
+        different structures to compare them (see common_limit). Bonds without a
+        value are thin and black.
+        """
+        show_hydrogens = str(show_hydrogens) == 'True'
+        layers = []
+        for layer in ('graphene','cof'):
+            data = self._layer(layer)
+            atom_values,bond_values,label = self._layer_values(layer,values)
+            if values == 'height':
+                bond_values = bond_values-np.mean(atom_values)
+                label = 'Height from layer mean / $\\AA$\n'+self._up()
+            atoms = np.array([show_hydrogens or symbol != 'H' for symbol in data('symbols')],dtype=bool)
+            bonds = atoms[np.array(data('bond_atoms'),dtype=int).reshape(-1,2)].all(axis=1)
+            segments = np.stack([np.column_stack([data(f'bondlist_{end}_coor_x'),data(f'bondlist_{end}_coor_y')])
+                                 for end in ('left','right')],axis=1)
+            layers.append((segments[bonds],bond_values[bonds]))
+            if label.startswith('strain'):
+                label = label.capitalize()
+        bond_values = np.concatenate([layer_values for _,layer_values in layers])
+        limit = self._largest(bond_values) if limit is None else limit
+        norm = Normalize(vmin=-limit,vmax=limit)
+        cmap = LinearSegmentedColormap.from_list('rgba',list(color),N=256)
+
+        fig, ax = plt.subplots()
+        ax.set_aspect('equal', adjustable='box')
+        for (segments,layer_values),width,order in zip(layers,(linewidth,cof_linewidth),(1,10)):
+            known = ~np.isnan(layer_values)
+            ax.add_collection(LineCollection(segments[~known],linewidths=linewidth,capstyle='round',colors='black',zorder=order))
+            if order == 10:
+                ax.add_collection(LineCollection(segments[known],linewidths=width+2,capstyle='round',colors='black',zorder=order))
+            ax.add_collection(LineCollection(segments[known],linewidths=width,capstyle='round',cmap=cmap,norm=norm,
+                                             array=layer_values[known],zorder=order+1))
+        corners = np.concatenate([segments for segments,_ in layers]).reshape(-1,2)
+        ax.set_xlim(corners[:,0].min()-1,corners[:,0].max()+1)
+        ax.set_ylim(corners[:,1].min()-1,corners[:,1].max()+1)
+
+        cax = make_axes_locatable(ax).append_axes("right", size="5%", pad="3%")
+        cb = fig.colorbar(ScalarMappable(norm=norm,cmap=cmap),cax=cax,extend=self._extend(bond_values,-limit,limit))
+        cb.ax.tick_params(labelsize=labelsize)
+        cb.set_label(label,fontsize=fontsize)
+        border = [withStroke(linewidth=cof_linewidth+2,foreground='black')]
+        handles = [Line2D([],[],color='0.6',linewidth=linewidth,label='Graphene'),
+                   Line2D([],[],color='0.8',linewidth=cof_linewidth,path_effects=border,label='COF')]
+        if np.isnan(bond_values).any():
+            handles.append(Line2D([],[],color='black',linewidth=linewidth,label='No value'))
+        ax.legend(handles=handles,loc='upper center',bbox_to_anchor=(0.5,-0.02),ncol=len(handles),frameon=False,fontsize=labelsize)
+        ax.set_xticks([])
+        ax.set_yticks([])
+        fig.savefig(f'{path}{name}.png',dpi = 600, bbox_inches = 'tight')
+        return fig, ax
+
+    @staticmethod
+    def _element_color(symbol):
+        """Color of an element, with carbon and hydrogen visible on a white map."""
+        return {'C': (0.2,0.2,0.2), 'H': (0.7,0.7,0.7)}.get(symbol,tuple(jmol_colors[atomic_numbers[symbol]]))
+
+    def _layer_values(self,layer,values):
+        """Return (value of each atom, value of each bond, label) of one layer. Labels do not name the layer."""
+        data = self._layer(layer)
+        pairs = np.array(data('bond_atoms'),dtype=int).reshape(-1,2)
+        if values == 'height':
+            return np.array(data('z_change')),np.array(data('bond_z_change')),'height from its mean / $\\AA$'
+        if values in ('xx','yy','xy'):
+            strain = np.array(data('strain_'+values))
+            return strain,strain[pairs].mean(axis=1),f'$\\epsilon_{{{values}}}$ / %'
+        if values in ('angstrom','percent'):
+            name,label = {'angstrom': ('bond_diff','\u0394d / $\\AA$'),'percent': ('bond_strain','strain / %')}[values]
+            change = np.array(data(name))
+            #an atom shows the mean of its bonds
+            known = ~np.isnan(change)
+            count = np.bincount(pairs[known,0],minlength=len(data('str_opt_x')))
+            total = np.bincount(pairs[known,0],weights=change[known],minlength=len(count))
+            return np.divide(total,count,out=np.full(len(count),np.nan),where=count > 0),change,label
+        raise ValueError(f"values must be 'height', 'angstrom', 'percent', 'xx', 'yy' or 'xy', got {values!r}")

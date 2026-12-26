@@ -207,7 +207,7 @@ def test_default_layer_is_graphene():
 def test_height_map_label_names_the_cof():
     sa = prepared_layers()
     fig, _ = sa.out_plane(COLORS, vmin=-1, vmax=1, layer="cof")
-    assert fig.axes[1].get_ylabel() == "Height from COF mean / $\\AA$"
+    assert fig.axes[1].get_ylabel().startswith("Height from COF mean / $\\AA$\n")
 
 
 def test_strain_map_color_scale():
