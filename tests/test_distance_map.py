@@ -5,6 +5,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pytest
+from ase import Atoms
 from ase.build import graphene
 from matplotlib.colors import to_rgba, to_rgba_array
 
@@ -119,6 +120,9 @@ def test_other_ranges_and_gradient():
     _, ax = sa.distance_map(after[1], mode="gradient")
     distance = sa.interlayer_distance(after[1])
     np.testing.assert_allclose(ax.collections[1].get_clim(), (distance.min(), distance.max()))
+    _, ax = sa.distance_map(after[1], gradient_range=(4, 6), vmin=3, vmax=7, color=["blue", "yellow", "red"])
+    scatter = ax.collections[1]
+    np.testing.assert_allclose(scatter.to_rgba([3, 3.9, 5, 6.1, 7]), to_rgba_array(["blue", "blue", "yellow", "red", "red"]), atol=0.01)
     _, ax = sa.distance_map(after[1], mode="gradient", vmin=3, vmax=7)
     assert ax.collections[1].get_clim() == (3, 7)
 
@@ -168,3 +172,80 @@ def test_overlay_leaves_room_for_the_axis_labels(tmp_path):
         if show_axes:
             assert legend.y1 <= ax.xaxis.label.get_window_extent().y0 + 1
     plt.close("all")
+
+
+def two_sheets(bend_below, bend_above, slide=(0, 0), size=10):
+    """Two graphenes that bend toward each other by different amounts, and their true distance.
+
+    The cell has no height, as in some of the original xyz files.
+    """
+    below = graphene(a=2.46, size=(size, size, 1), vacuum=10)
+    below.pbc = True
+    below.positions[:, 2] = 20
+    below.cell[2] = 0
+    above = below.copy()
+    pore = np.exp(-(pore_distance(below) / 5) ** 2)
+    below.positions[:, 2] += bend_below * pore
+    above.positions[:, 2] += 6.95 - bend_above * pore
+    above.positions[:, :2] += slide
+    sa = StrainAnalysis()
+    flake = sa.flake_generator(below, 1, 1, 1)
+    sa.prepare_G(flake, flake)
+    return sa, below, above, 6.95 - (bend_below + bend_above) * pore
+
+
+@pytest.mark.parametrize("bend", [(1.8, 1.8), (2.1, 1.5), (3, 0.6)])
+def test_midplane_is_exact_only_for_mirror_images(bend):
+    sa, below, above, true = two_sheets(*bend)
+    np.testing.assert_allclose(sa.interlayer_distance(above), true)
+    midplane = sa.interlayer_distance(above, method="midplane")
+    height = (below.positions[:, 2].mean() + above.positions[:, 2].mean()) / 2
+    np.testing.assert_allclose(midplane, 2 * np.abs(below.positions[:, 2] - height))
+    error = below.positions[:, 2] + above.positions[:, 2] - 2 * height
+    np.testing.assert_allclose(midplane - true, -error, atol=1e-9)
+    assert (np.abs(error).max() < 1e-9) == (bend[0] == bend[1])
+
+
+def test_midplane_needs_two_full_sheets():
+    original, relaxed, expected = sandwich()
+    sa, after = analysis(original, relaxed)
+    np.testing.assert_allclose(sa.interlayer_distance(after[1], method="midplane"), np.tile(expected, 4))
+    with pytest.raises(ValueError, match="method='sheet'"):
+        sa.interlayer_distance(after[2], method="midplane")
+    with pytest.raises(ValueError, match="method must be"):
+        sa.interlayer_distance(after[1], method="nearest")
+
+
+@pytest.mark.parametrize("slide", [0, 0.001, 0.05, 0.6])
+@pytest.mark.parametrize("stacking, partners", [("AA", 1), ("AB", 0.5)])
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_sliding_measures_a_known_movement(slide, stacking, partners, wrapped):
+    direction = np.array([np.cos(0.3), np.sin(0.3)])
+    bond = np.array([0, 2.46 / 3**0.5]) if stacking == "AB" else np.zeros(2)
+    sa, _, above, _ = two_sheets(0, 0, bond + slide * direction, size=5)
+    if wrapped: # atoms at the edge then have their partner in the next cell
+        above.cell[2, 2] = 50
+        above.wrap()
+    found = sa.sliding(above)
+    known = found[~np.isnan(found)]
+    if slide < 0.5: # in AB the other atoms come within reach later
+        assert len(known) == partners * len(found)
+        np.testing.assert_allclose(known, slide, atol=1e-9)
+    assert np.isclose(known, slide, atol=1e-9).sum() >= partners * len(found)
+
+
+def test_sliding_map():
+    sa, _, above, _ = two_sheets(0, 0, (0.02, 0), size=4)
+    fig, ax = sa.sliding_map(above, vmax=0.05)
+    assert ax.collections[1].get_clim() == (0, 0.05)
+    np.testing.assert_allclose(ax.collections[1].get_array(), 0.02)
+    assert fig.axes[1].get_ylabel().startswith("Sliding")
+    sa.sliding_map(two_sheets(0, 0, size=4)[2]) # no movement at all
+
+
+def test_lattice_change():
+    before = Atoms(cell=[14.723793, 14.725562, 54.5, 90, 90, 119.994687])
+    after = Atoms(cell=[14.812113, 14.812311, 40, 90, 90, 119.999553])
+    change = StrainAnalysis.lattice_change(before, after)
+    np.testing.assert_allclose(list(change.values()), [0.600, 0.589, 0.004], atol=5e-4)
+    assert StrainAnalysis.lattice_change(after, before)["a"] < 0

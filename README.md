@@ -118,6 +118,24 @@ A boundary belongs to the range above it. Values beyond the last boundary get th
 
 In `in_plane`, a gradient of your own colors still runs from the smallest to the largest value. Pass `limit`, or leave out `color`, to put zero in the middle.
 
+**Stretching a gradient.** Three options show more detail where most values are. They work in every map with a gradient:
+
+```python
+sa.out_plane(gradient_range=(-0.1, 0.1))                            # one solid color below -0.1 and one above 0.1
+sa.out_plane(ranges=[-0.4, -0.1, 0.1, 0.4], weights=[1, 3, 1])      # the middle range gets 3/5 of the gradient
+sa.out_plane(mode='gradient', ranges=[-0.4, -0.1, 0.1, 0.4])        # every range gets the same share
+```
+
+`color` can also be the name of a matplotlib colormap, such as `'RdBu_r'`.
+
+**Boundaries from percentiles.** `percentile_ranges` finds boundaries that hold a given share of the values, such as the lowest and highest 10 %. Pass all structures that you compare. Boundaries from one structure alone differ from the next one, and the same color would then mean different values.
+
+```python
+bounds = StrainAnalysis.percentile_ranges([sa_1, sa_2], (10, 90), values='height')
+sa_1.out_plane(['blue', 'lightgrey', 'red'], ranges=bounds)
+sa_2.out_plane(['blue', 'lightgrey', 'red'], ranges=bounds)
+```
+
 ## Distance between two graphene layers, and the published color styles
 `distance_map` shows how far each atom is from another layer, for example how close the two graphene sheets of a graphene/COF/graphene stack come inside the pores. Prepare one graphene with `prepare_G`, then pass the other one from the optimized structure:
 
@@ -131,7 +149,28 @@ fig, ax = sa.distance_map(layers_after[1], show_axes=True)
 
 The layer numbers depend on your file. With graphene on both sides of the COF, `align_structures` needs `graphene` and `cof`; without them it gives an error that lists the layers.
 
-By default the map uses fixed ranges with boundaries at 3, 3.5, 4, 6, 6.5 and 7 Å, from blue (close) to red (far), as in Figure 4b of [Zhao et al., *Small* 2026, e73525](https://doi.org/10.1002/smll.73525). `ranges`, `color` and `mode='gradient'` change this. The distance is vertical: the height of the other layer is interpolated between its atoms, at the position of each atom. Atoms with nothing opposite, such as graphene over the pores when the other layer is the COF, are grey. `sa.interlayer_distance(other)` returns the numbers.
+By default the map uses fixed ranges with boundaries at 3, 3.48, 4, 6, 6.52 and 7 Å, from blue (close) to red (far), as in Figure 4b of [Zhao et al., *Small* 2026, e73525](https://doi.org/10.1002/smll.73525). `ranges`, `color` and `mode='gradient'` change this. `linewidth=0.3, size=1` gives the thin lines of the figure. `sa.interlayer_distance(other)` returns the numbers.
+
+The distance only needs the optimized structure. Without an original one, prepare the same flake twice: `sa.prepare_G(flake, flake)`.
+
+**Two definitions of the distance.** They are the same only where the two sheets are mirror images of each other:
+
+- `method='sheet'` (default) is the vertical distance to the other sheet itself. Its height is interpolated between its atoms, at the position of each atom. Atoms with nothing opposite, such as graphene over the pores when the other layer is the COF, are grey.
+- `method='midplane'` is the definition of the published figure: twice the height of the atom above or below the plane halfway between the mean heights of the two sheets. It needs two full sheets.
+
+```python
+sa.distance_map(layers_after[1], linewidth=0.3, size=1, method='midplane')   # as published
+difference = sa.interlayer_distance(layers_after[1], method='midplane') - sa.interlayer_distance(layers_after[1])
+```
+
+If one sheet bends more than the other, `'midplane'` gives two different distances at the same place, too small on one sheet and too large on the other. In a model where the sheets bend by 2.1 and 1.5 Å, it is off by up to about 0.5 Å. A tilt of the whole stack has a similar effect. Check `difference` before you use `'midplane'` for numbers.
+
+**Sideways movement.** `sliding_map(other)` shows how far each atom is from the closest atom of the other sheet in the plane, so perfect stacking gives zero. In AB stacking only every second atom has a partner, the others are grey. This works up to half a bond length (0.71 Å); beyond that the closest atom is a different one than before. `sa.sliding(other)` returns the numbers.
+
+```python
+sa.sliding_map(layers_after[1], vmax=0.05)   # the same vmax for all structures
+StrainAnalysis.lattice_change(original_structure, optimized_structure)   # a, b and gamma, in percent
+```
 
 The gradient of Figure 4c is available for the bond length change:
 
@@ -205,6 +244,7 @@ Bonds are found by distance with a generous cutoff: about 2.1 Å for C-C and 1.7
 ## Key Features
 - Atomic layer separation analysis
 - Interlayer distance calculation, on average or as a map
+- Sideways movement between two sheets, and change of the cell
 - Heights with the same sign for every structure, in whichever order the layers were saved
 - Detailed strain mapping in both in-plane and out-of-plane directions
 - Strain tensor of each atom (stretch along x and y, shear)
