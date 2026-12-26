@@ -45,7 +45,7 @@ fig, ax = sa.in_plane(color=['green', 'yellow'], linewidth=1.5, unit='percent', 
 fig, ax = sa.out_plane(color=['blue', 'red'], layer='cof')
 ```
 
-Heights of the COF are measured from its own mean height, not from the graphene.
+The height map shows where each COF atom sits relative to the mean height of the relaxed COF. It is not the distance to the graphene, and not the change in height during relaxation.
 
 ## Key Features
 - Atomic layer separation analysis

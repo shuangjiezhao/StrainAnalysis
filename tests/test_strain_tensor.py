@@ -183,6 +183,12 @@ def test_default_layer_is_graphene():
     np.testing.assert_allclose(ax.collections[1].get_array(), sa.z_change)
 
 
+def test_height_map_label_names_the_cof():
+    sa = prepared_layers()
+    fig, _ = sa.out_plane(COLORS, vmin=-1, vmax=1, layer="cof")
+    assert fig.axes[1].get_ylabel() == "Height from COF mean / $\\AA$"
+
+
 def test_strain_map_color_scale():
     sa = prepared_layers()
     _, ax = sa.strain_map(COLORS, "yy", layer="cof")

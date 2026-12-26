@@ -334,7 +334,10 @@ class StrainAnalysis:
         cb.locator = ticker.MultipleLocator(base=colorbar_tick_locator)
         cb.update_ticks()
         cb.ax.tick_params(labelsize=labelsize)
-        cb.set_label('\u0394d / $\\AA$', fontsize=fontsize)
+        if str(layer).lower() == 'cof':
+            cb.set_label('Height from COF mean / $\\AA$', fontsize=fontsize)
+        else:
+            cb.set_label('\u0394d / $\\AA$', fontsize=fontsize)
         cb.ax.yaxis.set_ticks_position('right')
         
         ax.set_xticks([])
