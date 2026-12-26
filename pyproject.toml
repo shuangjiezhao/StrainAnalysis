@@ -1,0 +1,23 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "strain-analysis"
+version = "0.1.0"
+description = "Analyse and plot strain in layered 2D materials such as graphene and COFs"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.8"
+dependencies = [
+    "ase",
+    "matplotlib",
+    "numpy",
+]
+
+[project.urls]
+Repository = "https://github.com/shuangjiezhao/StrainAnalysis"
+
+[tool.hatch.build.targets.wheel]
+only-include = ["strain_analysis.py", "optimized_strain_analysis.py"]

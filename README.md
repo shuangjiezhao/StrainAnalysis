@@ -37,38 +37,74 @@ The percent values are stored in `bond_strain` (`bond_strain_cof` for a COF), in
 
 ### Install via pip
 ```bash
-pip install git+https://github.com/shuangjiezhao/strain-analysis.git
+pip install git+https://github.com/shuangjiezhao/StrainAnalysis.git
 ```
+This also installs NumPy, Matplotlib and ASE if they are missing.
+
 ## Usage
+This example runs as it is. It builds a small graphene sheet with a porous carbon sheet on top as a stand-in for a COF, and bends both slightly to imitate a relaxed structure.
+
 ```python
-### Example
+import matplotlib.pyplot as plt
+import numpy as np
+from ase.build import graphene
+
 from strain_analysis import StrainAnalysis
 
-### Initialize strain analysis
+# Build the original structure: graphene with a porous sheet 3.4 Å above it.
+# For your own data, use ase.io.read("your_file") for both structures instead.
+sheet = graphene(size=(6, 6, 1), vacuum=10)
+sheet.pbc = True
+frame = sheet.copy()
+frame.positions[:, 2] += 3.4
+pore_centre = frame.cell.cartesian_positions([10 / 18, 11 / 18, 0])  # centre of a hexagon
+distance = np.linalg.norm((frame.positions - pore_centre)[:, :2], axis=1)
+del frame[distance < 3.0]
+original_structure = sheet + frame
+
+# Imitate a relaxed structure with a smooth ripple
+optimized_structure = original_structure.copy()
+phase = 2 * np.pi * original_structure.get_scaled_positions()[:, 0]
+optimized_structure.positions[:, 0] += 0.05 * np.sin(phase)
+optimized_structure.positions[:, 2] += 0.3 * np.cos(phase)
+
+# Initialize strain analysis
 sa = StrainAnalysis()
 
-### Separate layers from original and optimized structures
+# Separate layers (here index 0 is the graphene and index 1 the COF)
 layers_before = sa.layer_sep(original_structure, True)
 layers_after = sa.layer_sep(optimized_structure, True)
 
-# Generate flakes for strain analysis
-flake_before = sa.flake_generator(layers_before[0], 2, 2, 1)
-flake_after = sa.flake_generator(layers_after[0], 2, 2, 1)
+# Generate 2 x 2 flakes of each layer
+graphene_before = sa.flake_generator(layers_before[0], 2, 2, 1)
+graphene_after = sa.flake_generator(layers_after[0], 2, 2, 1)
+cof_before = sa.flake_generator(layers_before[1], 2, 2, 1)
+cof_after = sa.flake_generator(layers_after[1], 2, 2, 1)
 
-# Prepare data for strain analysis
-sa.prepare_G(flake_before, flake_after, reference_distance)
+# Height (z, in Å) that counts as zero out-of-plane displacement:
+# here, the mean height of the original graphene layer
+reference_distance = sa.d_vacuum(layers_before[0])
 
-# Visualize out-of-plane strain
+# Prepare the graphene data (needed by out_plane and in_plane)
+sa.prepare_G(graphene_before, graphene_after, reference_distance)
+
+# Prepare the COF data (needed by add_COF)
+sa.prepare_COF(cof_before, cof_after)
+
+# Map the out-of-plane displacement
 fig, ax = sa.out_plane(color=['blue', 'red'])
-plt.show()
 
-# Visualize in-plane strain
-fig, ax = sa.in_plane(color=['green', 'yellow'])
-plt.show()
+# Map the in-plane bond length changes
+fig, ax = sa.in_plane(color=['green', 'yellow'], linewidth=1.5)
 
-# Add COF frame on top of graphene
-sa.add_COF(fig, ax, 'green', 'cof_frame', 'your/path/')
+# Draw the COF on top of the in-plane map and save it as ./cof_frame.png.
+# The folder must already exist and its path must end with a slash.
+sa.add_COF(fig, ax, 'black', 'cof_frame', './', clear_after='False')
+
+plt.show()
 ```
+
+`from optimized_strain_analysis import StrainAnalysis` also still works.
 
 ## Contributing
 We welcome contributions to this project! If you have any ideas, bug fixes, or feature requests, please feel free to submit a pull request. Before starting, please review the contributing guidelines.
