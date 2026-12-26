@@ -21,4 +21,4 @@ dependencies = [
 Repository = "https://github.com/shuangjiezhao/StrainAnalysis"
 
 [tool.hatch.build.targets.wheel]
-only-include = ["strain_analysis.py", "optimized_strain_analysis.py", "corrugation_analysis.py"]
+only-include = ["strain_analysis.py", "optimized_strain_analysis.py", "strain_export.py", "corrugation_analysis.py"]
