@@ -6,10 +6,19 @@ The Strain Analysis Toolkit is a powerful Python package designed for in-depth a
 ## Bonds that form or break
 Bonds before and after relaxation are paired by atom and periodic image, so both structures must list the same atoms in the same order. If a bond exists on only one side, `prepare_G` and `prepare_COF` give a warning and list it as `(i, j, cell_offset)`:
 
-- `bonds_formed`: bonds only in the optimized structure. Their `bond_diff` is `nan`, and `in_plane` draws them in grey.
+- `bonds_formed`: bonds only in the optimized structure. Their `bond_diff` and `bond_strain` are `nan`, and `in_plane` draws them in grey.
 - `bonds_broken`: bonds only in the original structure. They have no entry in `bond_diff`.
 
 `prepare_COF` uses the same names with a `_cof` suffix.
+
+## Units of the in-plane map
+`in_plane` shows the change in bond length in Å by default. Pass `unit='percent'` to show percent strain, (after - before) / before * 100, instead. `vmin` and `vmax` are in the chosen unit.
+
+```python
+fig, ax = sa.in_plane(color=['green', 'yellow'], linewidth=1.5, unit='percent')
+```
+
+The percent values are stored in `bond_strain` (`bond_strain_cof` for a COF), in the same order as `bond_diff`.
 
 ## Key Features
 - Atomic layer separation analysis
