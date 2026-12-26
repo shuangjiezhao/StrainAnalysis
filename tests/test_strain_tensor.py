@@ -110,6 +110,27 @@ def test_periodic_layer_with_a_smooth_strain_field():
     np.testing.assert_allclose(tensor(before, after), expected, atol=0.05 * slope.max())
 
 
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_edge_atoms_that_cross_the_cell_boundary(wrapped):
+    """Atoms of a flake get the strain of the periodic layer, also at its edge."""
+    before = graphene(a=2.46, size=(6, 6, 1), vacuum=10)
+    before.pbc = True
+    after = before.copy()
+    after.positions += np.random.default_rng(0).normal(0, 0.01, after.positions.shape)
+    assert (after.get_scaled_positions(wrap=False) < 0).any()
+    if wrapped:
+        after.wrap()
+    sa = StrainAnalysis()
+    flake_before = sa.flake_generator(before, 2, 2, 1)
+    result = tensor(flake_before, sa.flake_generator(after, 2, 2, 1, reference=before))
+
+    counts = bond_counts(flake_before)
+    np.testing.assert_array_equal(np.isnan(result[0]), counts < 2)
+    # a flake is four copies of the cell; compare the atoms that keep all their bonds
+    periodic = np.tile(tensor(before, after), 4)
+    np.testing.assert_allclose(result[:, counts == 3], periodic[:, counts == 3], atol=1e-8)
+
+
 def test_atoms_without_enough_bonds_have_no_strain():
     benzene = molecule("C6H6")
     result = tensor(benzene, deformed(benzene, np.diag([1.01, 1, 1])))
