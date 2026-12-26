@@ -56,45 +56,33 @@ class StrainAnalysis:
     def layer_sep(self,geometry,peoridicity): #geometry is Atoms object from ase
         bond_list = Analysis(geometry).all_bonds[0]
         collection = []
-        single_layer = []
-        trig = bond_list[0]
-        duplicate_check = []
-        single_layer = trig
-        while True:
-            trig_copy = trig
-            trig = []
-            for j in trig_copy:
-                for m in bond_list[j]:
-                    trig.append(m)
-            trig = list(set(trig))
-            for atom in trig:
-                if atom in single_layer:
-                    duplicate_check.append(0)
-                else:
-                    single_layer.append(atom)
-            if len(duplicate_check) == len(trig):
-                output = list(set(single_layer))
-                duplicate_check = []
-                for ind in output:
-                    bond_list[ind] = 0
-                single_layer = []
-                for i in bond_list:
-                    if i!=0:
-                        trig = i
-                for i,item in enumerate(output):
-                    output[i] = geometry[item]
-                if peoridicity == True:
-                    output_atoms = Atoms(output,pbc = True)
-                    output_atoms.set_cell(geometry.get_cell())
-                    collection.append(output_atoms)
-                else:
-                    output_atoms = Atoms(output)
-                    collection.append(output_atoms)
+        unassigned = set(range(len(geometry)))
+        start = 0
+        while unassigned:
+            #collect every atom connected to start through bonds;
+            #an atom without bonds forms a layer of its own
+            unassigned.remove(start)
+            single_layer = [start]
+            to_visit = [start]
+            while to_visit:
+                for atom in bond_list[to_visit.pop()]:
+                    if atom in unassigned:
+                        unassigned.remove(atom)
+                        single_layer.append(atom)
+                        to_visit.append(atom)
+
+            output = [geometry[ind] for ind in sorted(single_layer)]
+            if peoridicity == True:
+                output_atoms = Atoms(output,pbc = True)
+                output_atoms.set_cell(geometry.get_cell())
             else:
-                duplicate_check = []
-            check = np.array(bond_list,dtype=object)
-            if (check== 0).all() == True:
-                break
+                output_atoms = Atoms(output)
+            collection.append(output_atoms)
+
+            #the first layer contains atom 0, each following layer
+            #contains the last atom which is not assigned yet
+            if unassigned:
+                start = max(unassigned)
         return collection
     
     def flake_generator(self,geometry,x,y,z):
@@ -120,7 +108,7 @@ class StrainAnalysis:
             new_positions = list(map(lambda coor:[coor[0],coor[1],2*z_mean-coor[2]],positions))
             geometry.positions = new_positions
         if plane == 'xz':
-            new_positions = list(map(lambda coor:[coor[0],2*coor[1]-y_mean,coor[2]],positions))
+            new_positions = list(map(lambda coor:[coor[0],2*y_mean-coor[1],coor[2]],positions))
             geometry.positions = new_positions
         if plane == 'yz':
             new_positions = list(map(lambda coor:[2*x_mean-coor[0],coor[1],coor[2]],positions))
