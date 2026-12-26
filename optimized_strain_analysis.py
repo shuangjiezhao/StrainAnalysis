@@ -15,6 +15,7 @@ from mpl_toolkits.axes_grid1 import make_axes_locatable
 from matplotlib.cm import ScalarMappable
 from ase import build
 from scipy.spatial import cKDTree
+from scipy.spatial import Delaunay
 import matplotlib.ticker as ticker
 from matplotlib.collections import LineCollection
 from matplotlib.lines import Line2D
@@ -28,6 +29,11 @@ DIVERGING = ('#1757ac','0.8','#c8102e')
 #the same order for fixed ranges, with more hues: steps of DIVERGING look too similar to
 #read off a range. All seven can be told apart, also by color-blind readers
 RANGES = ('#1b2f7d','#2370cd','#35b4e8','0.8','#f2a600','#e8590c','#8f0f24')
+
+#colors and ranges of the published figures (Small 2026, e73525, Figure 4)
+PAPER_GRADIENT = ('red','cyan','blue')
+DISTANCE_COLORS = ('#2166ac','#d1e5f0','orange','#d6604d','#b2182b')
+DISTANCE_RANGES = (3,3.5,4,6,6.5,7)
 
 class StrainAnalysis:
     def __init__(self):
@@ -126,6 +132,44 @@ class StrainAnalysis:
         coor_2 = [i[2] for i in layer2.get_positions()]
         interlayer_d = abs(np.mean(coor_1)-np.mean(coor_2))
         return interlayer_d
+    def interlayer_distance(self,other,layer='graphene'):
+        """Vertical distance in Å from each atom of a prepared layer to the sheet other.
+
+        other is the second layer of the same optimized structure, from
+        layer_sep, for example the other graphene of a graphene/COF/graphene
+        stack. Its height is interpolated between its atoms at the x and y of
+        each atom of the flake. Atoms with nothing opposite, such as graphene
+        below the pores of a COF, get nan. If other is not periodic, this also
+        holds for atoms beyond its edge.
+        """
+        data = self._layer(layer)
+        flat = np.column_stack([data('str_opt_x'),data('str_opt_y')])
+        points = other.get_positions()
+        if other.get_pbc()[:2].all():
+            #repeat the sheet until it reaches beyond the flake on every side
+            cell = np.array(other.get_cell())[:2]
+            to_cells = np.linalg.inv(cell[:,:2])
+            margin = 5*np.linalg.norm(to_cells,axis=0)
+            low = np.floor((flat@to_cells).min(axis=0)-(points[:,:2]@to_cells).max(axis=0)-margin).astype(int)
+            high = np.ceil((flat@to_cells).max(axis=0)-(points[:,:2]@to_cells).min(axis=0)+margin).astype(int)
+            shifts = np.stack(np.meshgrid(*(np.arange(l,h+1) for l,h in zip(low,high))),axis=-1).reshape(-1,2)
+            points = (points[None]+(shifts@cell)[:,None]).reshape(-1,3)
+
+        distance = np.full(len(flat),np.nan)
+        if len(points) < 3:
+            return distance
+        mesh = Delaunay(points[:,:2])
+        found = mesh.find_simplex(flat)
+        corners = points[mesh.simplices[found]]
+        #a ring of the sheet has short triangles, a pore has long ones
+        longest = np.linalg.norm(corners[:,:,:2]-np.roll(corners[:,:,:2],1,axis=1),axis=2).max(axis=1)
+        covered = (found >= 0) & (longest < 3.5)
+        first = np.einsum('nij,nj->ni',mesh.transform[found,:2],flat-mesh.transform[found,2])
+        weights = np.column_stack([first,1-first.sum(axis=1)])
+        height = (weights*corners[:,:,2]).sum(axis=1)
+        distance[covered] = np.abs(height-np.array(data('str_opt_z')))[covered]
+        return distance
+
     def d_vacuum(self,layer):
         """Mean height of the layer above z = 0, negative for a layer below it."""
         return np.mean(layer.get_positions()[:,2])
@@ -518,6 +562,7 @@ class StrainAnalysis:
         results = {
             'str_opt_x': x,
             'str_opt_y': y,
+            'str_opt_z': z,
             'z_change': [height-reference_d for height in z],
             'bondlist_left_coor_x': [x[i] for i,_,_,_ in ends],
             'bondlist_left_coor_y': [y[i] for i,_,_,_ in ends],
@@ -689,7 +734,83 @@ class StrainAnalysis:
             raise ValueError('call prepare_G or prepare_COF for the structures first')
         return StrainAnalysis._largest(np.concatenate(found))
 
-    def out_plane(self, color=None, transparency=0.7, linewidth=0.5, vmin=None, vmax=None, labelsize=14, fontsize=16, colorbar_tick_locator=0.1, layer='graphene', limit=None, mode=None, ranges=None):
+    @staticmethod
+    def common_range(analyses, values='angstrom', layer='graphene'):
+        """Smallest and largest value of one layer in several structures.
+
+        Pass them as vmin and vmax to in_plane or out_plane, so that a gradient
+        that is not centered on zero is the same in all their maps. values is
+        the quantity, as in compare_layers.
+        """
+        found = [np.concatenate(analysis._layer_values(layer, values)[:2]) for analysis in analyses]
+        if not found:
+            raise ValueError('analyses must contain at least one structure')
+        return float(np.nanmin(np.concatenate(found))), float(np.nanmax(np.concatenate(found)))
+
+    @staticmethod
+    def _show_axes(ax, show_axes, labelsize, fontsize):
+        """Label x and y in Å, or remove their ticks."""
+        if show_axes:
+            ax.set_xlabel('X / $\\AA$', fontsize=fontsize)
+            ax.set_ylabel('Y / $\\AA$', fontsize=fontsize)
+            ax.tick_params(labelsize=labelsize)
+        else:
+            ax.set_xticks([])
+            ax.set_yticks([])
+
+    def distance_map(self, other, color=None, layer='graphene', linewidth=1, size=5, vmin=None, vmax=None, labelsize=12, fontsize=13, mode=None, ranges=None, show_axes=False):
+        """Map the distance of each atom to another layer, in Å.
+
+        other is that layer in the optimized structure, see interlayer_distance.
+        Bonds show the mean of their two atoms. Atoms and bonds without a
+        value are grey.
+
+        By default each range between 3, 3.5, 4, 6, 6.5 and 7 Å has its own
+        color, from blue (close) to red (far), so that a color means the same
+        distance for every structure. ranges lists other boundaries, with one
+        color each in color, or any other number of colors to spread over them.
+        mode='gradient' changes the color smoothly from vmin to vmax, by default
+        the smallest and largest distance.
+        """
+        data = self._layer(layer)
+        distance = self.interlayer_distance(other, layer)
+        if np.isnan(distance).all():
+            raise ValueError(f'no atom of the {layer} flake has an atom of the other layer above or below it')
+        color = list(DISTANCE_COLORS if color is None else color)
+        if mode == 'gradient':
+            vmin = np.nanmin(distance) if vmin is None else vmin
+            vmax = np.nanmax(distance) if vmax is None else vmax
+        else:
+            ranges = DISTANCE_RANGES if ranges is None else ranges
+            if np.ndim(ranges) != 1:
+                raise ValueError(f'ranges must be a list of boundaries from low to high, got {ranges!r}')
+            count = len(ranges)-1
+            if len(color) != count:
+                color = list(LinearSegmentedColormap.from_list('rgba', color)(np.linspace(0, 1, max(count, 1))))
+        cmap, norm, colorbar = self._color_scale(distance, color, mode, ranges, None, vmin, vmax)
+        if 'spacing' in colorbar:
+            colorbar['spacing'] = 'proportional'
+
+        fig, ax = plt.subplots()
+        ax.set_aspect('equal', adjustable='box')
+        x, y = np.array(data('str_opt_x')), np.array(data('str_opt_y'))
+        segments = np.stack([np.column_stack([data(f'bondlist_{end}_coor_x'), data(f'bondlist_{end}_coor_y')])
+                             for end in ('left', 'right')], axis=1)
+        lc = LineCollection(segments, linewidths=linewidth, cmap=cmap, norm=norm)
+        lc.set_array(np.ma.masked_invalid(distance[np.array(data('bond_atoms'), dtype=int).reshape(-1, 2)].mean(axis=1)))
+        ax.add_collection(lc)
+        scatter = ax.scatter(x, y, s=size, c=distance, cmap=cmap, norm=norm, linewidths=0, plotnonfinite=True, zorder=5)
+        ax.set_xlim(x.min() - 1, x.max() + 1)
+        ax.set_ylim(y.min() - 1, y.max() + 1)
+
+        cax = make_axes_locatable(ax).append_axes("right", size="5%", pad="3%")
+        cb = fig.colorbar(scatter, cax=cax, **colorbar)
+        cb.ax.tick_params(labelsize=labelsize)
+        cb.set_label('$d$ / $\\AA$', fontsize=fontsize)
+        self._show_axes(ax, show_axes, labelsize, fontsize)
+        return fig, ax
+
+    def out_plane(self, color=None, transparency=0.7, linewidth=0.5, vmin=None, vmax=None, labelsize=14, fontsize=16, colorbar_tick_locator=0.1, layer='graphene', limit=None, mode=None, ranges=None, show_axes=False):
         """Map the height of the atoms and bonds in Å.
 
         layer='graphene' (default) measures heights from the reference given to
@@ -706,6 +827,8 @@ class StrainAnalysis:
         of boundaries in Å, or the number of equal ranges up to limit (7 by
         default). color is then one color per range, or any other number of
         colors to spread over the ranges.
+
+        show_axes=True labels x and y in Å.
         """
         data = self._layer(layer)
         # Convert bond coordinates to segments format for LineCollection
@@ -762,12 +885,11 @@ class StrainAnalysis:
             cb.set_label('Graphene height / $\\AA$\n' + self._up(), fontsize=fontsize)
         cb.ax.yaxis.set_ticks_position('right')
         
-        ax.set_xticks([])
-        ax.set_yticks([])
+        self._show_axes(ax, show_axes, labelsize, fontsize)
         
         return fig, ax
     
-    def in_plane(self, color=None, linewidth=1.5, vmin=None, vmax=None, unit='angstrom', layer='graphene', limit=None, mode=None, ranges=None):
+    def in_plane(self, color=None, linewidth=1.5, vmin=None, vmax=None, unit='angstrom', layer='graphene', limit=None, mode=None, ranges=None, show_axes=False):
         """Map the bond length change onto the bonds.
 
         unit='angstrom' (default) colors bonds by the change in length in Å.
@@ -780,11 +902,18 @@ class StrainAnalysis:
         vmax. With limit they run from -limit to limit, so that the middle color
         is zero; this is also the scale if you give no colors.
         mode='ranges' gives each range of values one color, see out_plane.
+
+        color='paper' uses red, cyan and blue, from the shortest to the longest
+        bonds. In all other default colors blue means shorter and red longer.
+        show_axes=True labels x and y in Å.
         """
         data = self._layer(layer)
+        paper = isinstance(color, str) and color == 'paper'
+        if paper:
+            color = PAPER_GRADIENT
         if unit == 'angstrom':
             bond_values = data('bond_diff')
-            colorbar_label = '\u0394d / $\\AA$'
+            colorbar_label = '\u0394L / $\\AA$' if paper else '\u0394d / $\\AA$'
         elif unit == 'percent':
             bond_values = data('bond_strain')
             colorbar_label = 'Strain / %'
@@ -829,12 +958,11 @@ class StrainAnalysis:
         cb.ax.tick_params(labelsize=12)
         cb.set_label(colorbar_label, fontsize=13)
         
-        ax.set_xticks([])
-        ax.set_yticks([])
+        self._show_axes(ax, show_axes, 12, 13)
         
         return fig, ax
 
-    def strain_map(self, color=None, component='xx', layer='graphene', linewidth=1.5, size=8, vmin=None, vmax=None, labelsize=12, fontsize=13, limit=None, mode=None, ranges=None):
+    def strain_map(self, color=None, component='xx', layer='graphene', linewidth=1.5, size=8, vmin=None, vmax=None, labelsize=12, fontsize=13, limit=None, mode=None, ranges=None, show_axes=False):
         """Map one component of the strain tensor, in percent, onto the atoms.
 
         component is 'xx' (stretch along x), 'yy' (stretch along y) or 'xy'
@@ -885,8 +1013,7 @@ class StrainAnalysis:
         cb.ax.tick_params(labelsize=labelsize)
         cb.set_label(f'$\\epsilon_{{{component}}}$ / %', fontsize=fontsize)
 
-        ax.set_xticks([])
-        ax.set_yticks([])
+        self._show_axes(ax, show_axes, labelsize, fontsize)
 
         return fig, ax
 
@@ -947,6 +1074,8 @@ class StrainAnalysis:
             return ax.add_collection(LineCollection(np.stack([left,(left+right)/2],axis=1),linewidths=linewidth,
                                                     capstyle='round',alpha=transparancy,zorder=zorder,**colors),autolim=False)
 
+        #room for the labels of the x axis, if the map shows them
+        below = 0.22 if ax.get_xlabel() else 0
         view = ax.get_xlim(),ax.get_ylim()
         self._show_cof(ax,x,y)
         map_label = None
@@ -966,7 +1095,7 @@ class StrainAnalysis:
             handles = [Line2D([],[],linestyle='',marker='o',color=c,label=symbol) for symbol,c in palette.items()]
             #keep a legend that is already on the map
             previous = ax.get_legend()
-            legend = ax.legend(handles=handles,loc='upper center',bbox_to_anchor=(0.5,-0.02),ncol=max(len(handles),1),
+            legend = ax.legend(handles=handles,loc='upper center',bbox_to_anchor=(0.5,-0.02-below),ncol=max(len(handles),1),
                                frameon=False,fontsize=labelsize,title='COF',title_fontsize=fontsize)
             if previous is not None:
                 ax.add_artist(previous)
@@ -978,7 +1107,7 @@ class StrainAnalysis:
             cmap,norm,colorbar = self._color_scale(shown,color,mode,ranges,limit)
             added.append(half_bonds(cmap=cmap,norm=norm,array=np.ma.masked_invalid(bond_values[bonds])))
             atom_colors = {'c': atom_values[atoms],'cmap': cmap,'norm': norm,'plotnonfinite': True}
-            cax = ax.inset_axes([0,-0.1,1,0.05])
+            cax = ax.inset_axes([0,-0.1-below,1,0.05])
             cb = fig.colorbar(ScalarMappable(norm=norm,cmap=cmap),cax=cax,orientation='horizontal',**colorbar)
             cb.ax.tick_params(labelsize=labelsize)
             cb.set_label(label,fontsize=fontsize)

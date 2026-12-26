@@ -118,6 +118,37 @@ A boundary belongs to the range above it. Values beyond the last boundary get th
 
 In `in_plane`, a gradient of your own colors still runs from the smallest to the largest value. Pass `limit`, or leave out `color`, to put zero in the middle.
 
+## Distance between two graphene layers, and the published color styles
+`distance_map` shows how far each atom is from another layer, for example how close the two graphene sheets of a graphene/COF/graphene stack come inside the pores. Prepare one graphene with `prepare_G`, then pass the other one from the optimized structure:
+
+```python
+original_structure, optimized_structure = sa.align_structures(original_structure, optimized_structure, graphene=0, cof=2)
+layers_before = sa.layer_sep(original_structure, True)
+layers_after = sa.layer_sep(optimized_structure, True)
+# ... build the flakes of layers 0 and call prepare_G, as in the example below
+fig, ax = sa.distance_map(layers_after[1], show_axes=True)
+```
+
+The layer numbers depend on your file. With graphene on both sides of the COF, `align_structures` needs `graphene` and `cof`; without them it gives an error that lists the layers.
+
+By default the map uses fixed ranges with boundaries at 3, 3.5, 4, 6, 6.5 and 7 Å, from blue (close) to red (far), as in Figure 4b of [Zhao et al., *Small* 2026, e73525](https://doi.org/10.1002/smll.73525). `ranges`, `color` and `mode='gradient'` change this. The distance is vertical: the height of the other layer is interpolated between its atoms, at the position of each atom. Atoms with nothing opposite, such as graphene over the pores when the other layer is the COF, are grey. `sa.interlayer_distance(other)` returns the numbers.
+
+The gradient of Figure 4c is available for the bond length change:
+
+```python
+fig, ax = sa.in_plane(color='paper', linewidth=1, show_axes=True)
+```
+
+It runs from red (shortest) through cyan to blue (longest). This is the other way round than the default colors, where blue means shorter and red longer, so do not mix both in one comparison. As in the paper, the scale is fitted to each structure. To make a color mean the same change in several structures, share the scale:
+
+```python
+vmin, vmax = StrainAnalysis.common_range([sa_1, sa_2], 'angstrom')
+sa_1.in_plane(color='paper', vmin=vmin, vmax=vmax)
+sa_2.in_plane(color='paper', vmin=vmin, vmax=vmax)
+```
+
+`show_axes=True` labels x and y in Å. It also works in `out_plane` and `strain_map`.
+
 ## The COF on top of graphene
 There are three ways to show both layers in one figure. Call `prepare_G` and `prepare_COF` first.
 
@@ -151,7 +182,7 @@ sa.add_COF(fig, ax, ['blue', 'lightgrey', 'red'], 'cof_strain', './', values='pe
 
 ## Key Features
 - Atomic layer separation analysis
-- Interlayer distance calculation
+- Interlayer distance calculation, on average or as a map
 - Heights with the same sign for every structure, in whichever order the layers were saved
 - Detailed strain mapping in both in-plane and out-of-plane directions
 - Strain tensor of each atom (stretch along x and y, shear)
