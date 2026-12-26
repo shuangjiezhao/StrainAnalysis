@@ -35,6 +35,13 @@ class StrainAnalysis:
         #original length of each entry in bond_diff (nan for formed bonds)
         self.bond_length_orig = None
         self.bond_length_orig_cof = None
+        #strain of each atom in percent (nan where the bonds do not define it)
+        self.strain_xx = None
+        self.strain_yy = None
+        self.strain_xy = None
+        self.strain_xx_cof = None
+        self.strain_yy_cof = None
+        self.strain_xy_cof = None
 
     @staticmethod
     def percent_strain(before, after):
@@ -42,6 +49,56 @@ class StrainAnalysis:
         before = np.asarray(before, dtype=float)
         after = np.asarray(after, dtype=float)
         return (after - before) / before * 100
+
+    @staticmethod
+    def strain_tensor(atoms, before, after, n_atoms):
+        """In-plane strain of each atom, fitted to the bonds around it.
+
+        atoms holds the index of the atom each bond starts from, before and
+        after the bond vectors in the two structures (nan if the bond is
+        missing on one side). Returns (xx, yy, xy) in percent. xy is the tensor
+        shear, half of the engineering shear angle.
+
+        Rotating or tilting the layer gives no strain. Atoms whose bonds do not
+        span the xy plane (one bond, or bonds along one line) get nan.
+        """
+        atoms = np.asarray(atoms, dtype=int)
+        before = np.asarray(before, dtype=float).reshape(-1, 3)
+        after = np.asarray(after, dtype=float).reshape(-1, 3)
+        matched = ~np.isnan(before + after).any(axis=1)
+        atoms, before, after = atoms[matched], before[matched], after[matched]
+        flat = before[:, :2]
+
+        #sums over the bonds of each atom
+        moment = np.zeros((n_atoms, 2, 2))
+        sum_before = np.zeros((n_atoms, 3, 2))
+        sum_after = np.zeros((n_atoms, 3, 2))
+        np.add.at(moment, atoms, flat[:, :, None] * flat[:, None, :])
+        np.add.at(sum_before, atoms, before[:, :, None] * flat[:, None, :])
+        np.add.at(sum_after, atoms, after[:, :, None] * flat[:, None, :])
+
+        #bonds within about 10 degrees of one line are too close to fit
+        spread = np.linalg.eigvalsh(moment)
+        fitted = spread[:, 0] > 0.01 * spread[:, 1]
+        inverse = np.linalg.inv(moment[fitted])
+
+        #least-squares maps from the xy plane onto the two surfaces
+        map_before = sum_before[fitted] @ inverse
+        map_after = sum_after[fitted] @ inverse
+
+        def sqrt(matrices):
+            values, axes = np.linalg.eigh(matrices)
+            values = np.sqrt(np.clip(values, 0, None))
+            return (axes * values[:, None, :]) @ axes.transpose(0, 2, 1)
+
+        #right stretch relative to the original surface, which may be tilted
+        unstretch = np.linalg.inv(sqrt(map_before.transpose(0, 2, 1) @ map_before))
+        deformation = map_after @ unstretch
+        stretch = sqrt(deformation.transpose(0, 2, 1) @ deformation)
+
+        strain = np.full((n_atoms, 2, 2), np.nan)
+        strain[fitted] = (stretch - np.eye(2)) * 100
+        return strain[:, 0, 0], strain[:, 1, 1], strain[:, 0, 1]
 
     def d_interlayer(self,layer1,layer2):
         coor_1 = [i[2] for i in layer1.get_positions()]
@@ -138,10 +195,10 @@ class StrainAnalysis:
         """Pair the bonds of two structures by atom pair and periodic image.
 
         Atom i must be the same atom in both structures. Returns
-        (bonds, vectors, length_orig, bond_diff, formed, broken). The first four
-        have one entry per bond of str_opt and direction; length_orig and
-        bond_diff are nan for bonds that do not exist in str_orig. formed and
-        broken list each one-sided bond once.
+        (bonds, vectors, vectors_orig, length_orig, bond_diff, formed, broken).
+        The first five have one entry per bond of str_opt and direction;
+        vectors_orig, length_orig and bond_diff are nan for bonds that do not
+        exist in str_orig. formed and broken list each one-sided bond once.
         """
         if len(str_orig) != len(str_opt):
             raise ValueError('str_orig and str_opt must contain the same atoms in the same order, '
@@ -156,7 +213,8 @@ class StrainAnalysis:
 
         orig = self._bonds(str_orig,np.zeros_like(wraps))
         opt = self._bonds(str_opt,wraps)
-        length_orig = [float(np.linalg.norm(orig[b])) if b in orig else float('nan') for b in opt]
+        vectors_orig = [orig.get(b,np.full(3,np.nan)) for b in opt]
+        length_orig = [float(np.linalg.norm(v)) for v in vectors_orig]
         bond_diff = [float(np.linalg.norm(v))-l for v,l in zip(opt.values(),length_orig)]
 
         def one_sided(bonds,others):
@@ -171,18 +229,19 @@ class StrainAnalysis:
                           'two structures; they have no length change. See the bonds_formed and '
                           'bonds_broken attributes (bonds_formed_cof and bonds_broken_cof for a COF).',
                           stacklevel=4)
-        return list(opt),list(opt.values()),length_orig,bond_diff,formed,broken
+        return list(opt),list(opt.values()),vectors_orig,length_orig,bond_diff,formed,broken
 
     def _prepare(self,str_orig,str_opt,reference_d,suffix):
         """Compare two flakes and store the results as attributes ending in suffix.
 
         str_orig and str_opt are Atoms objects. Heights are measured from reference_d.
         """
-        bonds,vectors,length_orig,bond_diff,formed,broken = self._match_bonds(str_orig,str_opt)
+        bonds,vectors,vectors_orig,length_orig,bond_diff,formed,broken = self._match_bonds(str_orig,str_opt)
         x,y,z = (list(column) for column in str_opt.get_positions().T)
         #the right end of a bond is the bonded periodic image of atom j
         ends = [(i,x[i]+v[0],y[i]+v[1],z[i]+v[2]) for (i,j,image),v in zip(bonds,vectors)]
         length_opt = [np.linalg.norm(v) for v in vectors]
+        strain_xx,strain_yy,strain_xy = self.strain_tensor([i for i,_,_ in bonds],vectors_orig,vectors,len(str_opt))
 
         results = {
             'str_opt_x': x,
@@ -197,6 +256,10 @@ class StrainAnalysis:
             'bond_length_orig': length_orig,
             'bond_diff': bond_diff,
             'bond_strain': list(self.percent_strain(length_orig,length_opt)),
+            'bond_atoms': [(i,j) for i,j,_ in bonds],
+            'strain_xx': list(strain_xx),
+            'strain_yy': list(strain_yy),
+            'strain_xy': list(strain_xy),
             'bonds_formed': formed,
             'bonds_broken': broken,
         }
@@ -211,22 +274,38 @@ class StrainAnalysis:
         """Prepare COF flakes for plotting, with heights measured from the mean height of str_opt."""
         self._prepare(str_orig,str_opt,np.average(str_opt.get_positions()[:,2]),'_cof')
 
-    def out_plane(self, color, transparency=0.7, linewidth=0.5, vmin=None, vmax=None, labelsize=14, fontsize=16, colorbar_tick_locator=0.1):
+    def _layer(self,layer):
+        """Return a function that reads the stored results of 'graphene' or 'cof'."""
+        layers = {'graphene': ('','prepare_G'), 'cof': ('_cof','prepare_COF')}
+        if str(layer).lower() not in layers:
+            raise ValueError(f"layer must be 'graphene' or 'cof', got {layer!r}")
+        suffix,prepare = layers[str(layer).lower()]
+        if getattr(self,'bond_diff'+suffix,None) is None:
+            raise ValueError(f'call {prepare} before drawing the {layer} layer')
+        return lambda name: getattr(self,name+suffix)
+
+    def out_plane(self, color, transparency=0.7, linewidth=0.5, vmin=None, vmax=None, labelsize=14, fontsize=16, colorbar_tick_locator=0.1, layer='graphene'):
+        """Map the height of the atoms and bonds in Å.
+
+        layer='graphene' (default) measures heights from the reference given to
+        prepare_G, layer='cof' from the mean height of the COF.
+        """
+        data = self._layer(layer)
         # Convert bond coordinates to segments format for LineCollection
         segments = np.array([
             [[x1, y1], [x2, y2]] for x1, y1, x2, y2 in zip(
-                self.bondlist_left_coor_x,
-                self.bondlist_left_coor_y,
-                self.bondlist_right_coor_x,
-                self.bondlist_right_coor_y
+                data('bondlist_left_coor_x'),
+                data('bondlist_left_coor_y'),
+                data('bondlist_right_coor_x'),
+                data('bondlist_right_coor_y')
             )
         ])
         
         # Set up color mapping
         if vmin is None:
-            vmin = min(self.bond_z_change)
+            vmin = min(data('bond_z_change'))
         if vmax is None:
-            vmax = max(self.bond_z_change)
+            vmax = max(data('bond_z_change'))
             
         cmap = LinearSegmentedColormap.from_list('rgba', color, N=256)
         norm = Normalize(vmin=vmin, vmax=vmax)
@@ -236,17 +315,17 @@ class StrainAnalysis:
         ax.set_aspect('equal', adjustable='box')
         
         # Create LineCollection for bonds
-        lc = LineCollection(segments, linewidths=linewidth, colors=cmap(norm(self.bond_z_change)))
+        lc = LineCollection(segments, linewidths=linewidth, colors=cmap(norm(data('bond_z_change'))))
         ax.add_collection(lc)
         
         # Plot atoms using scatter (more efficient than multiple plot calls)
-        scatter = ax.scatter(self.str_opt_x, self.str_opt_y, s=1, 
-                           c=self.z_change, cmap=cmap, alpha=transparency,
+        scatter = ax.scatter(data('str_opt_x'), data('str_opt_y'), s=1, 
+                           c=data('z_change'), cmap=cmap, alpha=transparency,
                            vmin=vmin, vmax=vmax, zorder=5)
         
         # Set plot limits based on data
-        ax.set_xlim(np.min(self.str_opt_x) - 1, np.max(self.str_opt_x) + 1)
-        ax.set_ylim(np.min(self.str_opt_y) - 1, np.max(self.str_opt_y) + 1)
+        ax.set_xlim(np.min(data('str_opt_x')) - 1, np.max(data('str_opt_x')) + 1)
+        ax.set_ylim(np.min(data('str_opt_y')) - 1, np.max(data('str_opt_y')) + 1)
         
         # Add colorbar
         divider = make_axes_locatable(ax)
@@ -263,18 +342,20 @@ class StrainAnalysis:
         
         return fig, ax
     
-    def in_plane(self, color, linewidth, vmin=None, vmax=None, unit='angstrom'):
+    def in_plane(self, color, linewidth, vmin=None, vmax=None, unit='angstrom', layer='graphene'):
         """Map the bond length change onto the bonds.
 
         unit='angstrom' (default) colors bonds by the change in length in Å.
         unit='percent' colors them by (after - before) / before * 100.
         vmin and vmax are in the chosen unit.
+        layer='graphene' (default) or 'cof' selects the layer to draw.
         """
+        data = self._layer(layer)
         if unit == 'angstrom':
-            bond_values = self.bond_diff
+            bond_values = data('bond_diff')
             colorbar_label = '\u0394d / $\\AA$'
         elif unit == 'percent':
-            bond_values = self.bond_strain
+            bond_values = data('bond_strain')
             colorbar_label = 'Strain / %'
         else:
             raise ValueError(f"unit must be 'angstrom' or 'percent', got {unit!r}")
@@ -282,10 +363,10 @@ class StrainAnalysis:
         # Convert bond coordinates to segments format
         segments = np.array([
             [[x1, y1], [x2, y2]] for x1, y1, x2, y2 in zip(
-                self.bondlist_left_coor_x,
-                self.bondlist_left_coor_y,
-                self.bondlist_right_coor_x,
-                self.bondlist_right_coor_y
+                data('bondlist_left_coor_x'),
+                data('bondlist_left_coor_y'),
+                data('bondlist_right_coor_x'),
+                data('bondlist_right_coor_y')
             )
         ])
         
@@ -310,8 +391,8 @@ class StrainAnalysis:
         ax.add_collection(lc)
         
         # Set plot limits
-        ax.set_xlim(np.min(self.bondlist_left_coor_x) - 1, np.max(self.bondlist_right_coor_x) + 1)
-        ax.set_ylim(np.min(self.bondlist_left_coor_y) - 1, np.max(self.bondlist_right_coor_y) + 1)
+        ax.set_xlim(np.min(data('bondlist_left_coor_x')) - 1, np.max(data('bondlist_right_coor_x')) + 1)
+        ax.set_ylim(np.min(data('bondlist_left_coor_y')) - 1, np.max(data('bondlist_right_coor_y')) + 1)
         
         # Add colorbar
         divider = make_axes_locatable(ax)
@@ -323,6 +404,63 @@ class StrainAnalysis:
         ax.set_xticks([])
         ax.set_yticks([])
         
+        return fig, ax
+
+    def strain_map(self, color, component='xx', layer='graphene', linewidth=1.5, size=8, vmin=None, vmax=None, labelsize=12, fontsize=13):
+        """Map one component of the strain tensor, in percent, onto the atoms.
+
+        component is 'xx' (stretch along x), 'yy' (stretch along y) or 'xy'
+        (shear). Bonds show the mean of their two atoms. Atoms and bonds
+        without a value are grey. The color scale is centered on zero unless
+        vmin or vmax is given. layer is 'graphene' (default) or 'cof'.
+        """
+        if component not in ('xx', 'yy', 'xy'):
+            raise ValueError(f"component must be 'xx', 'yy' or 'xy', got {component!r}")
+        data = self._layer(layer)
+        strain = np.array(data('strain_' + component))
+        x, y = np.array(data('str_opt_x')), np.array(data('str_opt_y'))
+
+        # Center the color scale on zero
+        known = strain[~np.isnan(strain)]
+        limit = np.abs(known).max() if len(known) else 0
+        if limit < 1e-6: # no strain beyond rounding errors
+            limit = 1
+        vmin = -limit if vmin is None else vmin
+        vmax = limit if vmax is None else vmax
+        cmap = LinearSegmentedColormap.from_list('rgba', color, N=256)
+        cmap = cmap.with_extremes(bad='0.6')
+        norm = Normalize(vmin=vmin, vmax=vmax)
+
+        fig, ax = plt.subplots()
+        ax.set_aspect('equal', adjustable='box')
+
+        # Masked values are drawn in the 'bad' color
+        segments = np.array([
+            [[x1, y1], [x2, y2]] for x1, y1, x2, y2 in zip(
+                data('bondlist_left_coor_x'),
+                data('bondlist_left_coor_y'),
+                data('bondlist_right_coor_x'),
+                data('bondlist_right_coor_y')
+            )
+        ])
+        lc = LineCollection(segments, linewidths=linewidth, cmap=cmap, norm=norm)
+        lc.set_array(np.ma.masked_invalid([(strain[i] + strain[j]) / 2 for i, j in data('bond_atoms')]))
+        ax.add_collection(lc)
+        scatter = ax.scatter(x, y, s=size, c=strain, cmap=cmap, norm=norm,
+                             plotnonfinite=True, zorder=5)
+
+        ax.set_xlim(x.min() - 1, x.max() + 1)
+        ax.set_ylim(y.min() - 1, y.max() + 1)
+
+        divider = make_axes_locatable(ax)
+        cax = divider.append_axes("right", size="5%", pad="3%")
+        cb = plt.colorbar(scatter, cax=cax)
+        cb.ax.tick_params(labelsize=labelsize)
+        cb.set_label(f'$\\epsilon_{{{component}}}$ / %', fontsize=fontsize)
+
+        ax.set_xticks([])
+        ax.set_yticks([])
+
         return fig, ax
 
 #plot COF frame on top of graphene
