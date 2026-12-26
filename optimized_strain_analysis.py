@@ -8,6 +8,8 @@ import matplotlib.pyplot as plt
 import numpy as np
 from  matplotlib.colors import LinearSegmentedColormap
 from  matplotlib.colors import Normalize
+from matplotlib.colors import BoundaryNorm
+from matplotlib.colors import ListedColormap
 from matplotlib.colors import is_color_like
 from mpl_toolkits.axes_grid1 import make_axes_locatable
 from matplotlib.cm import ScalarMappable
@@ -23,6 +25,9 @@ import warnings
 
 #blue for negative, grey for zero, red for positive; also distinct for color-blind readers
 DIVERGING = ('#1757ac','0.8','#c8102e')
+#the same order for fixed ranges, with more hues: steps of DIVERGING look too similar to
+#read off a range. All seven can be told apart, also by color-blind readers
+RANGES = ('#1b2f7d','#2370cd','#35b4e8','0.8','#f2a600','#e8590c','#8f0f24')
 
 class StrainAnalysis:
     def __init__(self):
@@ -578,6 +583,85 @@ class StrainAnalysis:
         below, above = np.any(values < vmin - margin), np.any(values > vmax + margin)
         return {(True, True): 'both', (True, False): 'min', (False, True): 'max'}.get((bool(below), bool(above)), 'neither')
 
+    @staticmethod
+    def _round_ranges(count, limit):
+        """Boundaries of count equal ranges around zero that reach limit, with a round width."""
+        width = 2 * limit / count
+        power = 10.0 ** np.floor(np.log10(width))
+        steps = np.array([1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10])
+        width = steps[steps >= width / power * (1 - 1e-9)][0] * power
+        return (np.arange(count + 1) - count / 2) * width
+
+    @staticmethod
+    def _range_colors(bounds, color):
+        """One color for each range between bounds.
+
+        If color lists as many colors as there are ranges, they are used as they
+        are. Otherwise the colors (RANGES for None) are spread over the ranges,
+        with the middle color at zero and equal steps up and down, so that the
+        two directions never share a color.
+        """
+        if color is not None and len(color) == len(bounds) - 1:
+            return list(color)
+        below, above = np.sum(bounds[1:] <= 0), np.sum(bounds[:-1] >= 0)
+        #0 for the range around zero, then 1, 2, ... upwards and -1, -2, ... downwards
+        around = len(bounds) - 1 - below - above
+        step = np.arange(len(bounds) - 1) - below
+        if not around:
+            step = np.where(step >= 0, step + 1, step)
+        return LinearSegmentedColormap.from_list('rgba', list(RANGES if color is None else color), N=257)(0.5 + step / (2 * max(below, above, 1)))
+
+    @staticmethod
+    def _color_scale(values, color, mode, ranges, limit, vmin=None, vmax=None):
+        """Colors of a map: (cmap, norm, options of its colorbar).
+
+        mode is 'gradient' or 'ranges'; None means 'ranges' if ranges is given.
+        A gradient runs from vmin to vmax, or from -limit to limit without them.
+        """
+        if mode is None:
+            mode = 'gradient' if ranges is None else 'ranges'
+        if mode not in ('gradient', 'ranges'):
+            raise ValueError(f"mode must be 'gradient' or 'ranges', got {mode!r}")
+        if limit is not None and not (np.isfinite(limit) and limit > 0):
+            raise ValueError(f'limit must be a positive number, got {limit!r}')
+        if limit is not None and (vmin is not None or vmax is not None):
+            raise ValueError('give either limit or vmin and vmax, not both')
+
+        if mode == 'gradient':
+            if ranges is not None:
+                raise ValueError("ranges needs mode='ranges'")
+            if vmin is None and vmax is None:
+                limit = StrainAnalysis._largest(values) if limit is None else limit
+                vmin, vmax = -limit, limit
+            cmap = LinearSegmentedColormap.from_list('rgba', list(DIVERGING if color is None else color), N=256)
+            norm = Normalize(vmin=vmin, vmax=vmax)
+            colorbar = {}
+        else:
+            if vmin is not None or vmax is not None:
+                raise ValueError("vmin and vmax belong to mode='gradient'; set the boundaries with ranges instead")
+            if ranges is None:
+                ranges = len(RANGES)
+            if np.ndim(ranges) == 0:
+                if ranges != int(ranges) or ranges < 2:
+                    raise ValueError(f'the number of ranges must be a whole number of at least 2, got {ranges!r}')
+                bounds = StrainAnalysis._round_ranges(int(ranges), StrainAnalysis._largest(values) if limit is None else limit)
+            else:
+                if limit is not None:
+                    raise ValueError('limit has no effect when ranges lists the boundaries; leave one of them out')
+                bounds = np.array(ranges, dtype=float)
+                if bounds.ndim != 1 or len(bounds) < 2 or not np.isfinite(bounds).all() or np.any(np.diff(bounds) <= 0):
+                    raise ValueError(f'ranges must be a number, or a list of boundaries from low to high, got {ranges!r}')
+            colors = StrainAnalysis._range_colors(bounds, color)
+            cmap = ListedColormap(colors)
+            norm = BoundaryNorm(bounds, len(colors))
+            vmin, vmax = bounds[0], bounds[-1]
+            #blocks of equal height, so that narrow ranges can be read as well
+            colorbar = {'spacing': 'uniform', 'drawedges': True, 'ticks': bounds,
+                        'format': ticker.FuncFormatter(lambda value, _: f'{value:.4g}'.replace('-', '\u2212'))}
+        colorbar['extend'] = StrainAnalysis._extend(values, vmin, vmax)
+        #values that are missing are grey
+        return cmap.with_extremes(bad='0.6'), norm, colorbar
+
     def _up(self):
         """Direction of positive heights, for the label of a height map."""
         graphene, cof = getattr(self, 'mean_height', None), getattr(self, 'mean_height_cof', None)
@@ -605,7 +689,7 @@ class StrainAnalysis:
             raise ValueError('call prepare_G or prepare_COF for the structures first')
         return StrainAnalysis._largest(np.concatenate(found))
 
-    def out_plane(self, color=DIVERGING, transparency=0.7, linewidth=0.5, vmin=None, vmax=None, labelsize=14, fontsize=16, colorbar_tick_locator=0.1, layer='graphene', limit=None):
+    def out_plane(self, color=None, transparency=0.7, linewidth=0.5, vmin=None, vmax=None, labelsize=14, fontsize=16, colorbar_tick_locator=0.1, layer='graphene', limit=None, mode=None, ranges=None):
         """Map the height of the atoms and bonds in Å.
 
         layer='graphene' (default) measures heights from the reference given to
@@ -616,6 +700,12 @@ class StrainAnalysis:
         largest height of the layer by default. Give the same limit to the maps
         of different structures, so that a color means the same height in all of
         them (see common_limit). vmin and vmax set an uneven scale instead.
+
+        mode='gradient' (default) changes the color smoothly with the height.
+        mode='ranges' gives each range of heights one color. ranges is the list
+        of boundaries in Å, or the number of equal ranges up to limit (7 by
+        default). color is then one color per range, or any other number of
+        colors to spread over the ranges.
         """
         data = self._layer(layer)
         # Convert bond coordinates to segments format for LineCollection
@@ -630,21 +720,15 @@ class StrainAnalysis:
         
         # Set up color mapping
         heights = np.concatenate([data('z_change'), data('bond_z_change')])
-        if vmin is None and vmax is None:
-            if limit is None:
-                limit = self._largest(heights)
-                if abs(np.mean(heights)) > 0.5 and np.ptp(heights) < 0.2 * limit:
-                    warnings.warn(f'all heights of the {layer} layer are about {np.mean(heights):.2f} Å, so its '
-                                  'corrugation is hard to see; check the reference height given to prepare_G',
-                                  stacklevel=2)
-            vmin, vmax = -limit, limit
-        elif limit is not None:
-            raise ValueError('give either limit or vmin and vmax, not both')
-        vmin = min(data('bond_z_change')) if vmin is None else vmin
-        vmax = max(data('bond_z_change')) if vmax is None else vmax
-
-        cmap = LinearSegmentedColormap.from_list('rgba', color, N=256)
-        norm = Normalize(vmin=vmin, vmax=vmax)
+        if vmin is None and vmax is None and limit is None:
+            if abs(np.mean(heights)) > 0.5 and np.ptp(heights) < 0.2 * self._largest(heights):
+                warnings.warn(f'all heights of the {layer} layer are about {np.mean(heights):.2f} Å, so its '
+                              'corrugation is hard to see; check the reference height given to prepare_G',
+                              stacklevel=2)
+        elif limit is None and mode != 'ranges' and ranges is None:
+            vmin = min(data('bond_z_change')) if vmin is None else vmin
+            vmax = max(data('bond_z_change')) if vmax is None else vmax
+        cmap, norm, colorbar = self._color_scale(heights, color, mode, ranges, limit, vmin, vmax)
         
         # Create figure and axis
         fig, ax = plt.subplots()
@@ -657,7 +741,7 @@ class StrainAnalysis:
         # Plot atoms using scatter (more efficient than multiple plot calls)
         ax.scatter(data('str_opt_x'), data('str_opt_y'), s=1,
                            c=data('z_change'), cmap=cmap, alpha=transparency,
-                           vmin=vmin, vmax=vmax, zorder=5)
+                           norm=norm, zorder=5)
         
         # Set plot limits based on data
         ax.set_xlim(np.min(data('str_opt_x')) - 1, np.max(data('str_opt_x')) + 1)
@@ -667,9 +751,10 @@ class StrainAnalysis:
         divider = make_axes_locatable(ax)
         cax = divider.append_axes("right", size="5%", pad="3%")
         # The bar shows the full colors of the bonds, without the transparency of the atoms
-        cb = plt.colorbar(ScalarMappable(norm=norm, cmap=cmap), cax=cax, extend=self._extend(heights, vmin, vmax))
-        cb.locator = ticker.MultipleLocator(base=colorbar_tick_locator)
-        cb.update_ticks()
+        cb = plt.colorbar(ScalarMappable(norm=norm, cmap=cmap), cax=cax, **colorbar)
+        if 'ticks' not in colorbar:
+            cb.locator = ticker.MultipleLocator(base=colorbar_tick_locator)
+            cb.update_ticks()
         cb.ax.tick_params(labelsize=labelsize)
         if str(layer).lower() == 'cof':
             cb.set_label('Height from COF mean / $\\AA$\n' + self._up(), fontsize=fontsize)
@@ -682,13 +767,19 @@ class StrainAnalysis:
         
         return fig, ax
     
-    def in_plane(self, color, linewidth, vmin=None, vmax=None, unit='angstrom', layer='graphene'):
+    def in_plane(self, color=None, linewidth=1.5, vmin=None, vmax=None, unit='angstrom', layer='graphene', limit=None, mode=None, ranges=None):
         """Map the bond length change onto the bonds.
 
         unit='angstrom' (default) colors bonds by the change in length in Å.
         unit='percent' colors them by (after - before) / before * 100.
-        vmin and vmax are in the chosen unit.
+        vmin, vmax, limit and ranges are in the chosen unit.
         layer='graphene' (default) or 'cof' selects the layer to draw.
+
+        mode='gradient' (default) changes the color smoothly with the value. Your
+        own colors run from the smallest to the largest value, or from vmin to
+        vmax. With limit they run from -limit to limit, so that the middle color
+        is zero; this is also the scale if you give no colors.
+        mode='ranges' gives each range of values one color, see out_plane.
         """
         data = self._layer(layer)
         if unit == 'angstrom':
@@ -711,15 +802,12 @@ class StrainAnalysis:
         ])
         
         # Set up color mapping
-        if vmin is None:
-            vmin = np.nanmin(bond_values)
-        if vmax is None:
-            vmax = np.nanmax(bond_values)
-            
-        cmap_bond = LinearSegmentedColormap.from_list('rgba', color, N=256)
+        centered = limit is not None or (color is None and vmin is None and vmax is None)
+        if not centered and mode != 'ranges' and ranges is None:
+            vmin = np.nanmin(bond_values) if vmin is None else vmin
+            vmax = np.nanmax(bond_values) if vmax is None else vmax
         # bonds without an original length are grey
-        cmap_bond = cmap_bond.with_extremes(bad='0.6')
-        norm = Normalize(vmin=vmin, vmax=vmax)
+        cmap_bond, norm, colorbar = self._color_scale(bond_values, color, mode, ranges, limit, vmin, vmax)
         
         # Create figure and axis
         fig, ax = plt.subplots()
@@ -727,7 +815,7 @@ class StrainAnalysis:
         
         # Create and add LineCollection
         lc = LineCollection(segments, linewidths=linewidth, cmap=cmap_bond, norm=norm)
-        lc.set_array(np.array(bond_values))
+        lc.set_array(np.ma.masked_invalid(bond_values))
         ax.add_collection(lc)
         
         # Set plot limits
@@ -737,7 +825,7 @@ class StrainAnalysis:
         # Add colorbar
         divider = make_axes_locatable(ax)
         cax = divider.append_axes("right", size="5%", pad="3%")
-        cb = plt.colorbar(lc, cax=cax)
+        cb = plt.colorbar(lc, cax=cax, **colorbar)
         cb.ax.tick_params(labelsize=12)
         cb.set_label(colorbar_label, fontsize=13)
         
@@ -746,13 +834,17 @@ class StrainAnalysis:
         
         return fig, ax
 
-    def strain_map(self, color, component='xx', layer='graphene', linewidth=1.5, size=8, vmin=None, vmax=None, labelsize=12, fontsize=13):
+    def strain_map(self, color=None, component='xx', layer='graphene', linewidth=1.5, size=8, vmin=None, vmax=None, labelsize=12, fontsize=13, limit=None, mode=None, ranges=None):
         """Map one component of the strain tensor, in percent, onto the atoms.
 
         component is 'xx' (stretch along x), 'yy' (stretch along y) or 'xy'
         (shear). Bonds show the mean of their two atoms. Atoms and bonds
         without a value are grey. The color scale is centered on zero unless
         vmin or vmax is given. layer is 'graphene' (default) or 'cof'.
+
+        The scale runs from -limit to limit, by default the largest strain.
+        mode='gradient' (default) changes the color smoothly with the strain,
+        mode='ranges' gives each range of strains one color, see out_plane.
         """
         if component not in ('xx', 'yy', 'xy'):
             raise ValueError(f"component must be 'xx', 'yy' or 'xy', got {component!r}")
@@ -761,15 +853,10 @@ class StrainAnalysis:
         x, y = np.array(data('str_opt_x')), np.array(data('str_opt_y'))
 
         # Center the color scale on zero
-        known = strain[~np.isnan(strain)]
-        limit = np.abs(known).max() if len(known) else 0
-        if limit < 1e-6: # no strain beyond rounding errors
-            limit = 1
-        vmin = -limit if vmin is None else vmin
-        vmax = limit if vmax is None else vmax
-        cmap = LinearSegmentedColormap.from_list('rgba', color, N=256)
-        cmap = cmap.with_extremes(bad='0.6')
-        norm = Normalize(vmin=vmin, vmax=vmax)
+        if (vmin is None) != (vmax is None) and mode != 'ranges' and ranges is None:
+            vmin = -self._largest(strain) if vmin is None else vmin
+            vmax = self._largest(strain) if vmax is None else vmax
+        cmap, norm, colorbar = self._color_scale(strain, color, mode, ranges, limit, vmin, vmax)
 
         fig, ax = plt.subplots()
         ax.set_aspect('equal', adjustable='box')
@@ -794,7 +881,7 @@ class StrainAnalysis:
 
         divider = make_axes_locatable(ax)
         cax = divider.append_axes("right", size="5%", pad="3%")
-        cb = plt.colorbar(scatter, cax=cax)
+        cb = plt.colorbar(scatter, cax=cax, **colorbar)
         cb.ax.tick_params(labelsize=labelsize)
         cb.set_label(f'$\\epsilon_{{{component}}}$ / %', fontsize=fontsize)
 
@@ -806,7 +893,7 @@ class StrainAnalysis:
 #plot COF frame on top of graphene
     def add_COF(self,fig,ax,color,name,path,show_atoms = 'False',clear_after = 'True',transparancy = 1,zorder = 10,linewidth = 1.5,
                 outline = 1,outline_color = None,atom_size = None,show_hydrogens = 'True',values = 'height',limit = None,
-                labelsize = 12,fontsize = 13):
+                labelsize = 12,fontsize = 13,mode = None,ranges = None):
         """Draw the COF on top of a graphene map and save the figure as path + name + '.png'.
 
         color sets how the COF is drawn:
@@ -815,13 +902,14 @@ class StrainAnalysis:
           A dict such as {'N': 'orange'} does the same with your own colors
         - a list of colors, such as ['blue', 'lightgrey', 'red'], maps values of
           the COF itself and adds a second colorbar below the map. This is clearest
-          over a map in greys. To see the same quantity in both layers on one
-          color scale, use compare_layers instead
+          over a map in greys. None does the same with default colors. To see the
+          same quantity in both layers on one color scale, use compare_layers instead
 
         values selects what a list of colors shows: 'height' (from the COF mean,
         in Å), 'angstrom' or 'percent' (bond length change), or 'xx', 'yy' or
         'xy' (strain tensor, in percent). The scale runs from -limit to limit, by
-        default the largest value in the COF.
+        default the largest value in the COF. mode='ranges' gives each range of
+        these values one color instead of a smooth gradient, see out_plane.
 
         outline is the width in points of the border that separates the COF
         from the map; 0 removes it. outline_color is white by default, and black
@@ -832,6 +920,8 @@ class StrainAnalysis:
         show_atoms,clear_after,show_hydrogens = (str(flag) == 'True' for flag in (show_atoms,clear_after,show_hydrogens))
         by_element = isinstance(color,dict) or (isinstance(color,str) and color == 'elements')
         by_value = not by_element and not is_color_like(color)
+        if not by_value and (mode is not None or ranges is not None):
+            raise ValueError('mode and ranges color the COF by its values; pass a list of colors, or None for the default ones')
         if outline_color is None:
             outline_color = 'black' if by_value else 'white'
         if atom_size is None:
@@ -885,13 +975,11 @@ class StrainAnalysis:
             atom_values,bond_values,label = self._layer_values('cof',values)
             label = 'COF '+label+('\n'+self._up() if values == 'height' else '')
             shown = np.concatenate([atom_values[atoms],bond_values[bonds]])
-            limit = self._largest(shown) if limit is None else limit
-            norm = Normalize(vmin=-limit,vmax=limit)
-            cmap = LinearSegmentedColormap.from_list('rgba',color,N=256).with_extremes(bad='0.6')
+            cmap,norm,colorbar = self._color_scale(shown,color,mode,ranges,limit)
             added.append(half_bonds(cmap=cmap,norm=norm,array=np.ma.masked_invalid(bond_values[bonds])))
             atom_colors = {'c': atom_values[atoms],'cmap': cmap,'norm': norm,'plotnonfinite': True}
             cax = ax.inset_axes([0,-0.1,1,0.05])
-            cb = fig.colorbar(ScalarMappable(norm=norm,cmap=cmap),cax=cax,orientation='horizontal',extend=self._extend(shown,-limit,limit))
+            cb = fig.colorbar(ScalarMappable(norm=norm,cmap=cmap),cax=cax,orientation='horizontal',**colorbar)
             cb.ax.tick_params(labelsize=labelsize)
             cb.set_label(label,fontsize=fontsize)
             added.append(cax)
@@ -927,8 +1015,8 @@ class StrainAnalysis:
             if low <= min(graphene) and high >= max(graphene):
                 put(min(low,min(coordinates)-1),max(high,max(coordinates)+1))
 
-    def compare_layers(self,name,path,values = 'percent',color = DIVERGING,limit = None,linewidth = 1.2,cof_linewidth = 2.5,
-                       show_hydrogens = 'True',labelsize = 12,fontsize = 13):
+    def compare_layers(self,name,path,values = 'percent',color = None,limit = None,linewidth = 1.2,cof_linewidth = 2.5,
+                       show_hydrogens = 'True',labelsize = 12,fontsize = 13,mode = None,ranges = None):
         """Map the same quantity in the graphene and the COF on one color scale.
 
         The same color means the same value in both layers. The COF is drawn
@@ -941,6 +1029,9 @@ class StrainAnalysis:
         largest value of the two layers. Give the same limit to the figures of
         different structures to compare them (see common_limit). Bonds without a
         value are thin and black.
+
+        mode='gradient' (default) changes the color smoothly with the value,
+        mode='ranges' gives each range of values one color, see out_plane.
         """
         show_hydrogens = str(show_hydrogens) == 'True'
         layers = []
@@ -958,9 +1049,7 @@ class StrainAnalysis:
             if label.startswith('strain'):
                 label = label.capitalize()
         bond_values = np.concatenate([layer_values for _,layer_values in layers])
-        limit = self._largest(bond_values) if limit is None else limit
-        norm = Normalize(vmin=-limit,vmax=limit)
-        cmap = LinearSegmentedColormap.from_list('rgba',list(color),N=256)
+        cmap,norm,colorbar = self._color_scale(bond_values,color,mode,ranges,limit)
 
         fig, ax = plt.subplots()
         ax.set_aspect('equal', adjustable='box')
@@ -976,7 +1065,7 @@ class StrainAnalysis:
         ax.set_ylim(corners[:,1].min()-1,corners[:,1].max()+1)
 
         cax = make_axes_locatable(ax).append_axes("right", size="5%", pad="3%")
-        cb = fig.colorbar(ScalarMappable(norm=norm,cmap=cmap),cax=cax,extend=self._extend(bond_values,-limit,limit))
+        cb = fig.colorbar(ScalarMappable(norm=norm,cmap=cmap),cax=cax,**colorbar)
         cb.ax.tick_params(labelsize=labelsize)
         cb.set_label(label,fontsize=fontsize)
         border = [withStroke(linewidth=cof_linewidth+2,foreground='black')]
