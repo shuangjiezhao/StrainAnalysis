@@ -79,6 +79,45 @@ sa_2.out_plane(limit=limit)
 
 An arrow at the end of a colorbar means that some values lie beyond the scale. The label says which direction is up. `vmin` and `vmax` still set an uneven scale.
 
+## Two color modes: smooth gradient or fixed ranges
+Every map can show its values in two ways:
+
+- `mode='gradient'` (default) changes the color smoothly with the value, so gradual changes stay visible.
+- `mode='ranges'` gives each range of values its own color, so you can read off which range a bond or an atom is in.
+
+```python
+sa.out_plane(mode='gradient')
+sa.out_plane(mode='ranges')                                      # 7 equal ranges
+sa.out_plane(ranges=[-0.3, -0.2, -0.1, -0.02, 0.02, 0.1, 0.2, 0.3])   # your own boundaries in Å
+```
+
+`ranges` is a list of boundaries from low to high, in the unit of the map, or the number of equal ranges. Giving `ranges` selects the mode by itself. Both modes work in `out_plane`, `in_plane`, `strain_map` and `compare_layers`, and in `add_COF` when it colors the COF by its values.
+
+```python
+sa.in_plane(unit='percent', ranges=[-3, -2, -1, -0.2, 0.2, 1, 2, 3])
+sa.compare_layers('strain_ranges', './', values='percent', mode='ranges')
+```
+
+**Colors.** Without `color`, blues are negative, grey is around zero, and yellow to dark red is positive. The seven default colors can be told apart by color-blind readers too; with more than three ranges on one side of zero, neighbors become more similar. To choose the colors yourself, give one per range:
+
+```python
+sa.out_plane(ranges=[-0.3, -0.1, 0.1, 0.3], color=['blue', 'lightgrey', 'red'])
+```
+
+If the number of colors differs from the number of ranges, they are spread over the ranges with the middle color at zero.
+
+**Comparing structures.** The same list of boundaries gives the same colors in every figure. With a number of ranges, the boundaries depend on the largest value, so pass a common `limit` as well. The ranges cover at least `limit`, which is rounded up to give round boundaries.
+
+```python
+limit = StrainAnalysis.common_limit([sa_1, sa_2])
+sa_1.out_plane(mode='ranges', limit=limit)
+sa_2.out_plane(mode='ranges', limit=limit)
+```
+
+A boundary belongs to the range above it. Values beyond the last boundary get the color of the last range, and the colorbar shows an arrow. Include a range around zero, such as -0.02 to 0.02, so that tiny changes stay grey.
+
+In `in_plane`, a gradient of your own colors still runs from the smallest to the largest value. Pass `limit`, or leave out `color`, to put zero in the middle.
+
 ## The COF on top of graphene
 There are three ways to show both layers in one figure. Call `prepare_G` and `prepare_COF` first.
 
@@ -117,6 +156,7 @@ sa.add_COF(fig, ax, ['blue', 'lightgrey', 'red'], 'cof_strain', './', values='pe
 - Detailed strain mapping in both in-plane and out-of-plane directions
 - Strain tensor of each atom (stretch along x and y, shear)
 - Graphene and COF structure manipulation
+- Smooth gradient or fixed color ranges in every map
 - Customizable visualization options
 
 ## Installation
