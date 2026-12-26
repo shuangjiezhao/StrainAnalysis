@@ -53,6 +53,14 @@ plt.show()
 sa.add_COF(fig, ax, 'green', 'cof_frame', 'your/path/')
 ```
 
+### Bonds that form or break
+Bonds before and after relaxation are paired by atom and periodic image, so both structures must list the same atoms in the same order. If a bond exists on only one side, `prepare_G` and `prepare_COF` give a warning and list it as `(i, j, cell_offset)`:
+
+- `bonds_formed`: bonds only in the optimized structure. Their `bond_diff` is `nan`, and `in_plane` draws them in grey.
+- `bonds_broken`: bonds only in the original structure. They have no entry in `bond_diff`.
+
+`prepare_COF` uses the same names with a `_cof` suffix.
+
 ## Contributing
 We welcome contributions to this project! If you have any ideas, bug fixes, or feature requests, please feel free to submit a pull request. Before starting, please review the contributing guidelines.
 

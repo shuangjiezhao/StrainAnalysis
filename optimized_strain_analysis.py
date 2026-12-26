@@ -1,6 +1,7 @@
 from ase import Atoms
 import ase
 from ase.geometry.analysis import Analysis
+from ase.neighborlist import build_neighbor_list
 import matplotlib.pyplot as plt
 import numpy as np
 from  matplotlib.colors import LinearSegmentedColormap
@@ -10,6 +11,7 @@ from matplotlib.cm import ScalarMappable
 from ase import build
 import matplotlib.ticker as ticker
 from matplotlib.collections import LineCollection
+import warnings
 
 class StrainAnalysis:
     def __init__(self):
@@ -22,6 +24,14 @@ class StrainAnalysis:
         self.str_opt_y = None
         self.bond_diff = None
         self.z_change = None
+        #bonds present on only one side, as (i, j, (a, b, c)) with i <= j
+        self.bonds_formed = None
+        self.bonds_broken = None
+        self.bonds_formed_cof = None
+        self.bonds_broken_cof = None
+        #original length of each entry in bond_diff (nan for formed bonds)
+        self.bond_length_orig = None
+        self.bond_length_orig_cof = None
     def d_interlayer(self,layer1,layer2):
         coor_1 = [i[2] for i in layer1.get_positions()]
         coor_2 = [i[2] for i in layer2.get_positions()]
@@ -106,6 +116,64 @@ class StrainAnalysis:
             geometry.positions = new_positions
         return 
     
+    def _bonds(self,geometry,wraps):
+        """Return {(i, j, image): bond vector} for all bonds, in both directions.
+
+        image is the periodic cell offset (a, b, c) of atom j. wraps holds the
+        number of cells each atom was wrapped by, so that a bond keeps its key
+        when one of its atoms crosses a cell boundary during relaxation.
+        """
+        neighbors = build_neighbor_list(geometry,self_interaction=False,bothways=True)
+        positions = geometry.get_positions()
+        cell = geometry.get_cell()
+        bonds = {}
+        for i in range(len(geometry)):
+            indices,offsets = neighbors.get_neighbors(i)
+            vectors = positions[indices]+offsets@cell-positions[i]
+            images = offsets+wraps[indices]-wraps[i]
+            for j,image,vector in zip(indices,images,vectors):
+                bonds[(i,int(j),tuple(int(n) for n in image))] = vector
+        return dict(sorted(bonds.items()))
+
+    def _match_bonds(self,str_orig,str_opt):
+        """Pair the bonds of two structures by atom pair and periodic image.
+
+        Atom i must be the same atom in both structures. Returns
+        (bonds, vectors, length_orig, bond_diff, formed, broken). The first four
+        have one entry per bond of str_opt and direction; length_orig and
+        bond_diff are nan for bonds that do not exist in str_orig. formed and
+        broken list each one-sided bond once.
+        """
+        if len(str_orig) != len(str_opt):
+            raise ValueError('str_orig and str_opt must contain the same atoms in the same order, '
+                             f'got {len(str_orig)} and {len(str_opt)} atoms')
+        wraps = np.zeros((len(str_opt),3),dtype=int)
+        periodic = str_orig.get_pbc() & str_opt.get_pbc()
+        if periodic.any() and len(str_opt) > 0:
+            shift = (str_opt.get_scaled_positions(wrap=False)
+                     -str_orig.get_scaled_positions(wrap=False))
+            #relative to one atom, so that a rigid translation does not matter
+            wraps = np.rint((shift-shift[0])*periodic).astype(int)
+
+        orig = self._bonds(str_orig,np.zeros_like(wraps))
+        opt = self._bonds(str_opt,wraps)
+        length_orig = [float(np.linalg.norm(orig[b])) if b in orig else float('nan') for b in opt]
+        bond_diff = [float(np.linalg.norm(v))-l for v,l in zip(opt.values(),length_orig)]
+
+        def one_sided(bonds,others):
+            #each bond is stored as (i, j, image) and (j, i, -image); keep one
+            return [(i,j,image) for i,j,image in bonds
+                    if (i,j,image) not in others
+                    and (i,image) <= (j,tuple(-n for n in image))]
+        formed = one_sided(opt,orig)
+        broken = one_sided(orig,opt)
+        if formed or broken:
+            warnings.warn(f'{len(formed)} bond(s) formed and {len(broken)} bond(s) broke between the '
+                          'two structures; they have no length change. See the bonds_formed and '
+                          'bonds_broken attributes (bonds_formed_cof and bonds_broken_cof for a COF).',
+                          stacklevel=3)
+        return list(opt),list(opt.values()),length_orig,bond_diff,formed,broken
+
     def prepare_G(self,str_orig,str_opt,refernece_d):
 #python simple plot for strain
 #prepare data of structure
@@ -118,13 +186,9 @@ class StrainAnalysis:
         str_opt_y = []
         str_opt_z = []
         z_change = []
-        bond_length_orig = []
-        bond_length_opt = []
         z_atoms_up = []
         z_atoms_down = []
         z_atoms_neutral = []
-        bondlist_left = []
-        bondlist_right = []
         bondlist_left_coor_x = []
         bondlist_right_coor_x = []
         bondlist_left_coor_y = []
@@ -143,9 +207,6 @@ class StrainAnalysis:
             str_opt_y.append(c2[1])
             str_opt_z.append(c2[2])
             
-        str_orig_bond = Analysis(str_orig).all_bonds
-        str_opt_bond = Analysis(str_opt).all_bonds
-        
 #get the change along z axis and within horizontal plane        
         for i in str_opt_z:
             z_change.append(i-refernece_d)
@@ -159,30 +220,20 @@ class StrainAnalysis:
             elif coor == 0:
                 z_atoms_neutral.append(count)
     
-#bond length change
-        for atom,bonded_array in zip(range(len(str_orig_z)),str_orig_bond[0]):
-            for bonded in bonded_array:
-                bond_length_orig.append(str_orig.get_distance(atom,bonded))
-        for atom,bonded_array in zip(range(len(str_opt_z)),str_opt_bond[0]):
-            for bonded in bonded_array:
-                bond_length_opt.append(str_opt.get_distance(atom,bonded))
-
-        bond_diff = [i-j for i,j in zip(bond_length_opt,bond_length_orig)]
+#bond length change, bonds are paired by atoms and not by list position
+        bonds,vectors,bond_length_orig,bond_diff,formed,broken = self._match_bonds(str_orig,str_opt)
 
 
 ##create list for bonds of graphene, compare the center with average to determine up or down        
 
-        for i in range(len(str_opt_bond[0])):
-            for index in str_opt_bond[0][i]:
-                bondlist_left.append(i)
-                bondlist_right.append(index)
-        for i,j in zip(bondlist_left,bondlist_right):
+        for (i,j,image),vector in zip(bonds,vectors):
+            #the right end is the bonded periodic image of atom j
             bondlist_left_coor_x.append(str_opt_x[i])
-            bondlist_right_coor_x.append(str_opt_x[j])
+            bondlist_right_coor_x.append(str_opt_x[i]+vector[0])
             bondlist_left_coor_y.append(str_opt_y[i])
-            bondlist_right_coor_y.append(str_opt_y[j])
+            bondlist_right_coor_y.append(str_opt_y[i]+vector[1])
             bondlist_left_coor_z.append(str_opt_z[i])
-            bondlist_right_coor_z.append(str_opt_z[j])
+            bondlist_right_coor_z.append(str_opt_z[i]+vector[2])
         for i,j in zip(bondlist_left_coor_z,bondlist_right_coor_z):
             bond_z_change.append((i+j)/2-refernece_d)
             #bond_z_change.append((i+j)/2-np.average(str_opt_z))
@@ -195,6 +246,9 @@ class StrainAnalysis:
         self.str_opt_x = str_opt_x
         self.str_opt_y = str_opt_y
         self.bond_diff = bond_diff
+        self.bond_length_orig = bond_length_orig
+        self.bonds_formed = formed
+        self.bonds_broken = broken
         self.z_change = z_change
         return 
           
@@ -210,13 +264,9 @@ class StrainAnalysis:
         str_opt_y = []
         str_opt_z = []
         z_change = []
-        bond_length_orig = []
-        bond_length_opt = []
         z_atoms_up = []
         z_atoms_down = []
         z_atoms_neutral = []
-        bondlist_left = []
-        bondlist_right = []
         bondlist_left_coor_x = []
         bondlist_right_coor_x = []
         bondlist_left_coor_y = []
@@ -235,9 +285,6 @@ class StrainAnalysis:
             str_opt_y.append(c2[1])
             str_opt_z.append(c2[2])
             
-        str_orig_bond = Analysis(str_orig).all_bonds
-        str_opt_bond = Analysis(str_opt).all_bonds
-        
 #get the change along z axis and within horizontal plane        
         for i in str_opt_z:
             z_change.append(i-np.average(str_opt_z))
@@ -250,30 +297,20 @@ class StrainAnalysis:
             elif coor == 0:
                 z_atoms_neutral.append(count)
     
-#bond length change
-        for atom,bonded_array in zip(range(len(str_orig_z)),str_orig_bond[0]):
-            for bonded in bonded_array:
-                bond_length_orig.append(str_orig.get_distance(atom,bonded))
-        for atom,bonded_array in zip(range(len(str_opt_z)),str_opt_bond[0]):
-            for bonded in bonded_array:
-                bond_length_opt.append(str_opt.get_distance(atom,bonded))
-
-        bond_diff = [i-j for i,j in zip(bond_length_opt,bond_length_orig)]
+#bond length change, bonds are paired by atoms and not by list position
+        bonds,vectors,bond_length_orig,bond_diff,formed,broken = self._match_bonds(str_orig,str_opt)
 
 
 ##create list for bonds of graphene, compare the center with average to determine up or down        
 
-        for i in range(len(str_opt_bond[0])):
-            for index in str_opt_bond[0][i]:
-                bondlist_left.append(i)
-                bondlist_right.append(index)
-        for i,j in zip(bondlist_left,bondlist_right):
+        for (i,j,image),vector in zip(bonds,vectors):
+            #the right end is the bonded periodic image of atom j
             bondlist_left_coor_x.append(str_opt_x[i])
-            bondlist_right_coor_x.append(str_opt_x[j])
+            bondlist_right_coor_x.append(str_opt_x[i]+vector[0])
             bondlist_left_coor_y.append(str_opt_y[i])
-            bondlist_right_coor_y.append(str_opt_y[j])
+            bondlist_right_coor_y.append(str_opt_y[i]+vector[1])
             bondlist_left_coor_z.append(str_opt_z[i])
-            bondlist_right_coor_z.append(str_opt_z[j])
+            bondlist_right_coor_z.append(str_opt_z[i]+vector[2])
         for i,j in zip(bondlist_left_coor_z,bondlist_right_coor_z):
             bond_z_change.append((i+j)/2-np.average(str_opt_z))
             
@@ -285,6 +322,9 @@ class StrainAnalysis:
         self.str_opt_x_cof = str_opt_x
         self.str_opt_y_cof = str_opt_y
         self.bond_diff_cof = bond_diff
+        self.bond_length_orig_cof = bond_length_orig
+        self.bonds_formed_cof = formed
+        self.bonds_broken_cof = broken
         self.z_change_cof = z_change    
         return
     
@@ -353,11 +393,13 @@ class StrainAnalysis:
         
         # Set up color mapping
         if vmin is None:
-            vmin = min(self.bond_diff)
+            vmin = np.nanmin(self.bond_diff)
         if vmax is None:
-            vmax = max(self.bond_diff)
+            vmax = np.nanmax(self.bond_diff)
             
         cmap_bond = LinearSegmentedColormap.from_list('rgba', color, N=256)
+        # bonds without an original length are grey
+        cmap_bond = cmap_bond.with_extremes(bad='0.6')
         norm = Normalize(vmin=vmin, vmax=vmax)
         
         # Create figure and axis
